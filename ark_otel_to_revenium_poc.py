@@ -297,6 +297,9 @@ def build_revenium_payload(span: dict, agent_name_override: str = None) -> dict:
     # Determine operation type
     operation_type = determine_operation_type(span)
 
+    # Get operation subtype from tool.name if available
+    operation_subtype = a("tool.name")
+
     # Determine stop reason based on status code
     status_code = span.get("status_code", "").strip()
     if status_code and status_code.lower() in ["error", "failed"]:
@@ -319,9 +322,10 @@ def build_revenium_payload(span: dict, agent_name_override: str = None) -> dict:
         "stopReason": stop_reason,
         "costType": "AI",
         "isStreamed": True,
-        "taskType": operation_type.lower(),
+        "taskType": operation_subtype,
         "agent": agent,
         "operationType": operation_type,
+        "operationSubtype": operation_subtype,
         "inputTokenCount": int(input_tokens),
         "outputTokenCount": int(output_tokens),
         "reasoningTokenCount": 0,
