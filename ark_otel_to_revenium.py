@@ -23,6 +23,7 @@ LOG_WINDOW = os.getenv("LOG_WINDOW", "1m")  # How far back to look for logs
 shutdown_requested = False
 processed_spans = set()  # Track span IDs we've already sent
 
+
 # --- Helpers -----------------------------------------------------------------
 
 
