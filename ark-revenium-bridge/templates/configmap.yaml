@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ark-revenium-bridge.fullname" . }}-otel-config
+  namespace: {{ .Values.namespace }}
+data:
+  otel-config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint:
+              0.0.0.0:{{ .Values.collector.otlpHttpPort }}
+
+    processors:
+      batch: { }
+
+    exporters:
+      file:
+        path: {{ .Values.collector.filePath }}
+        # If your collector version supports it, you can uncomment format:
+        # format: json
+
+    service:
+      pipelines:
+        traces:
+          receivers: [ otlp ]
+          processors: [ batch ]
+          exporters: [ file ]

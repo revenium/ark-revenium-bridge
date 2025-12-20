@@ -1,0 +1,6 @@
+apiVersion: v2
+name: ark-finops-bridge
+description: OTEL Collector + Revenium bridge sidecar for Ark token metering
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

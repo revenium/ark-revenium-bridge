@@ -4,6 +4,7 @@ collector:
   image: otel/opentelemetry-collector:latest
   replicas: 1
   otlpHttpPort: 4318
+  # Collector writes spans here (JSONL)
   filePath: /var/log/otel/ark-traces.jsonl
 
 bridge:
@@ -16,10 +17,9 @@ bridge:
 
 revenium:
   apiUrl: "https://api.dev.hcapp.io/meter/v2/ai/completions"
-  # For demos, set these explicitly.
   orgId: "ark_poc"
   productId: ""
-  # Put your API key here for a POC (or better: `--set-file` / external secret for clients)
+  # For local POC only. Prefer --set revenium.apiKey=... at install time.
   apiKey: "REPLACE_ME"
 
 resources:

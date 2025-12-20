@@ -63,12 +63,12 @@ Reads from `/var/log/ark-traces.json` inside the otel-collector pod in the obser
 
 **Daemon mode (default)** - continuously polls for new traces:
 ```bash
-python ark_otel_to_revenium_poc.py
+python ark_otel_to_revenium.py
 ```
 
 **One-shot mode** - runs once and exits:
 ```bash
-DAEMON_MODE=false python ark_otel_to_revenium_poc.py
+DAEMON_MODE=false python ark_otel_to_revenium.py
 ```
 
 **Custom configuration**:
@@ -76,7 +76,7 @@ DAEMON_MODE=false python ark_otel_to_revenium_poc.py
 DAEMON_MODE=true \
 POLL_INTERVAL_SECONDS=60 \
 LOG_WINDOW=2m \
-python ark_otel_to_revenium_poc.py
+python ark_otel_to_revenium.py
 ```
 
 The daemon mode automatically:
