@@ -1,0 +1,27 @@
+namespace: observability
+
+collector:
+  image: otel/opentelemetry-collector:latest
+  replicas: 1
+  otlpHttpPort: 4318
+  filePath: /var/log/otel/ark-traces.jsonl
+
+bridge:
+  image: revenium/ark-otel-bridge:local
+  imagePullPolicy: IfNotPresent
+  pollIntervalSeconds: "0.5"
+  maxDedupeKeys: "10000"
+  traceFile: /var/log/otel/ark-traces.jsonl
+  checkpointFile: /var/lib/bridge/checkpoint.json
+
+revenium:
+  apiUrl: "https://api.dev.hcapp.io/meter/v2/ai/completions"
+  # For demos, set these explicitly.
+  orgId: "ark_poc"
+  productId: ""
+  # Put your API key here for a POC (or better: `--set-file` / external secret for clients)
+  apiKey: "REPLACE_ME"
+
+resources:
+  collector: {}
+  bridge: {}
