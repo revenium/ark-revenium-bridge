@@ -134,9 +134,9 @@ def build_payload(span: dict, agent_name: str | None = None) -> dict:
         op_type = "EMBED"
 
     stop_reason = "END"
-    # if status has code != 0, treat as error (best-effort)
+    # OTLP status codes: 0/UNSET=unset, 1/OK=success, 2/ERROR=error
     status_code = (span.get("status") or {}).get("code")
-    if status_code not in (None, 0, "STATUS_CODE_UNSET"):
+    if status_code in (2, "STATUS_CODE_ERROR"):
         stop_reason = "ERROR"
 
     trace_id = span.get("trace_id")

@@ -4,157 +4,129 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is an OpenTelemetry to Revenium bridge that extracts AI/LLM telemetry data from ARK's OpenTelemetry collector and forwards it to Revenium's metering API for usage tracking and billing.
+This project is an **OpenTelemetry-to-Revenium bridge** designed to meter AI/LLM token usage for the Ark platform. It consists of:
 
-The bridge reads OpenTelemetry span data (either from file exports or kubectl logs) containing LLM interaction metrics (tokens, model info, timing) and transforms them into Revenium completion payloads.
+1. **Python bridge script** (`bridge.py`) - Tail-reads OpenTelemetry trace files and forwards LLM usage metrics to Revenium's metering API
+2. **Helm chart** (`ark-revenium-bridge/`) - Deploys a sidecar pod with both an OTEL Collector and the bridge script
 
-## Architecture
+### Architecture
 
-Two implementation approaches exist:
+The system operates as a **sidecar pattern**:
+- **OTEL Collector container**: Receives OTLP traces over HTTP (port 4318), batches them, and exports to a local JSONL file (`/var/log/otel/ark-traces.jsonl`)
+- **Bridge container**: Continuously tail-reads the JSONL file, extracts LLM spans, transforms them to Revenium's API format, and posts metering data
 
-1. **bridge.py** - File-based approach that reads JSON span exports from the OTel collector pod
-2. **ark_otel_to_revenium_poc.py** - Log-based approach that parses debug exporter output from kubectl logs
+The two containers share a volume (`otel-spool`) for the trace file, and the bridge maintains checkpointing state in `/var/lib/bridge/checkpoint.json` to avoid duplicate processing across restarts.
 
-Both implementations:
-- Extract span data from OpenTelemetry (trace IDs, timestamps, attributes)
-- Identify "query" or "CHAIN" spans as metering units
-- Parse LLM-specific attributes (token counts, model names, providers)
-- Transform to Revenium API payload format
-- POST to Revenium metering endpoint
+## Development Commands
 
-### Key Data Flow
+### Python Bridge
 
-```
-OTel Collector → Span Export (JSON or Debug Logs) → Bridge Parser → Revenium API
-```
-
-The bridge identifies spans with:
-- Names starting with "query." OR
-- Attribute `openinference.span.kind` = "CHAIN" or "LLM"
-
-## Environment Setup
-
-Required environment variables:
-- `REVENIUM_METERING_API_KEY` - API key for Revenium (required)
-- `REVENIUM_ORG_ID` - Organization ID (defaults: "demo-org" or "ark_poc")
-- `REVENIUM_PRODUCT_ID` - Product ID (optional)
-
-Daemon mode configuration (ark_otel_to_revenium_poc.py only):
-- `DAEMON_MODE` - Run continuously (default: "true")
-- `POLL_INTERVAL_SECONDS` - Seconds between polls (default: 30)
-- `LOG_WINDOW` - How far back to look for logs (default: "1m")
-
-Set up Python environment:
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install requests
-```
-
-## Running the Bridge
-
-### File-based (bridge.py):
-```bash
+# Run locally (requires Python 3.11+)
 python bridge.py
+
+# Install dependencies (only 'requests' is required)
+pip install requests
+
+# Environment variables for local testing:
+export REVENIUM_API_URL="https://api.dev.hcapp.io/meter/v2/ai/completions"
+export REVENIUM_METERING_API_KEY="your-api-key"
+export REVENIUM_ORG_ID="ark_poc"
+export OTEL_TRACE_FILE="/path/to/ark-traces.jsonl"
+export CHECKPOINT_FILE="/tmp/checkpoint.json"
 ```
-Reads from `/var/log/ark-traces.json` inside the otel-collector pod in the observability namespace. Runs once and exits.
 
-### Log-based (ark_otel_to_revenium_poc.py):
+### Docker Image
 
-**Daemon mode (default)** - continuously polls for new traces:
 ```bash
-python ark_otel_to_revenium.py
+# Build the bridge image
+docker build -t revenium/ark-otel-bridge:local .
+
+# Run the container
+docker run --rm \
+  -e REVENIUM_METERING_API_KEY="your-key" \
+  -v /path/to/traces:/var/log/otel \
+  -v /path/to/checkpoint:/var/lib/bridge \
+  revenium/ark-otel-bridge:local
 ```
 
-**One-shot mode** - runs once and exits:
+### Helm Chart
+
 ```bash
-DAEMON_MODE=false python ark_otel_to_revenium.py
+# Install or upgrade the chart
+helm upgrade --install ark-revenium-bridge ./ark-revenium-bridge \
+  --namespace observability \
+  --create-namespace \
+  --set revenium.apiKey="your-api-key" \
+  --set revenium.orgId="your-org-id"
+
+# Uninstall
+helm uninstall ark-revenium-bridge --namespace observability
+
+# Template and inspect generated manifests
+helm template ark-revenium-bridge ./ark-revenium-bridge
+
+# Check deployment status
+kubectl get pods -n observability
+kubectl logs -n observability -l app.kubernetes.io/name=ark-revenium-bridge -c revenium-bridge
+kubectl logs -n observability -l app.kubernetes.io/name=ark-revenium-bridge -c otel-collector
 ```
 
-**Custom configuration**:
-```bash
-DAEMON_MODE=true \
-POLL_INTERVAL_SECONDS=60 \
-LOG_WINDOW=2m \
-python ark_otel_to_revenium.py
-```
+## Code Architecture
 
-The daemon mode automatically:
-- Tracks processed spans to avoid duplicates
-- Handles graceful shutdown on SIGINT/SIGTERM (Ctrl+C)
-- Continues running on transient errors
-- Limits memory usage by capping the duplicate tracking cache
+### Bridge Script (`bridge.py`)
 
-Both require kubectl access to the observability namespace.
+**Core Components:**
 
-### Running as a System Service
+1. **Checkpointing System** (`load_checkpoint()`, `save_checkpoint()`):
+   - Tracks file offset and dedupe keys to survive restarts
+   - Atomic writes using temp file + `os.replace()`
 
-To run as a systemd service, create `/etc/systemd/system/otel-revenium-bridge.service`:
+2. **OTLP JSON Parsing** (`extract_spans_from_otlp_json()`, `_attr_map()`):
+   - Handles variations in OTLP JSON field naming (camelCase vs snake_case)
+   - Extracts spans from nested `resourceSpans → scopeSpans → spans` structure
+   - Normalizes span attributes into a flat dictionary
 
-```ini
-[Unit]
-Description=OTEL to Revenium Bridge
-After=network.target
+3. **Span Filtering**:
+   - Only processes spans with `openinference.span.kind == "LLM"` to avoid double-counting
+   - Deduplicates by `trace_id:span_id` composite key
+   - Extracts agent name from AGENT-kind spans in the same trace
 
-[Service]
-Type=simple
-User=<your-user>
-WorkingDirectory=/path/to/otel-revenium-bridge
-Environment="REVENIUM_METERING_API_KEY=<your-key>"
-Environment="REVENIUM_ORG_ID=ark_poc"
-Environment="DAEMON_MODE=true"
-Environment="POLL_INTERVAL_SECONDS=30"
-Environment="LOG_WINDOW=1m"
-ExecStart=/path/to/.venv/bin/python ark_otel_to_revenium_poc.py
-Restart=on-failure
-RestartSec=10
+4. **Revenium Mapping** (`build_payload()`):
+   - Maps OTLP attributes to Revenium's API schema
+   - Token counts: `gen_ai.usage.{input,output,total}_tokens` → `{input,output,total}TokenCount`
+   - Model info: `llm.model.name`, `llm.model.type` → `model`, `provider`
+   - Operation type: Infers `CHAT` vs `EMBED` from URL path
+   - Stop reason: Maps OTLP status codes to `END` or `ERROR`
+   - Timing: Converts nanosecond timestamps to ISO-8601, calculates duration in milliseconds
 
-[Install]
-WantedBy=multi-user.target
-```
+5. **Polling Loop** (`main()`):
+   - Handles file rotation (resets offset if file shrank)
+   - Graceful shutdown on SIGINT/SIGTERM
+   - JSONL parsing (one trace per line)
 
-Then enable and start:
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable otel-revenium-bridge
-sudo systemctl start otel-revenium-bridge
-sudo systemctl status otel-revenium-bridge
-```
+### Helm Chart
 
-## Key Implementation Details
+**Key Files:**
+- `values.yaml`: Configuration for collector settings, bridge settings, Revenium API credentials
+- `templates/deployment.yaml`: Defines the sidecar pod with both containers and shared volumes
+- `templates/configmap.yaml`: OTEL Collector configuration (OTLP receiver → batch processor → file exporter)
+- `templates/secret.yaml`: Stores Revenium API credentials as Kubernetes secrets
 
-### Span Attribute Mapping
+**Important Configuration:**
+- Shared volume `otel-spool` (emptyDir) between containers for the trace file
+- Bridge uses `envFrom` to load Revenium credentials from the secret
+- OTEL Collector writes JSONL to `/var/log/otel/ark-traces.jsonl`
+- Bridge checkpointing to `/var/lib/bridge/checkpoint.json` (emptyDir volume)
 
-The bridge looks for these OpenTelemetry attributes and maps them to Revenium fields:
+## Key Design Decisions
 
-- Token counts: `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.total_tokens`
-  - Fallbacks: `tokens.prompt`, `tokens.completion`, `tokens.total`
-- Model: `llm.model.name`
-- Provider: `llm.model.type` or `type` (defaults to "OpenAI")
-- Agent: `agent.name`
-- Transaction ID: `session.id` or `query.name` (generates UUID if missing)
+1. **File-based integration**: OTEL Collector exports to local file rather than direct HTTP endpoint to decouple components and provide crash resilience via checkpointing
 
-### Revenium Payload Structure
+2. **Deduplication strategy**: In-memory set of recent `trace_id:span_id` keys (max 10k) prevents duplicate metering when file is re-read after restarts
 
-The payload sent to `https://api.revenium.io/meter/v2/ai/completions` includes:
-- Token counts (input, output, total, reasoning, cache)
-- Model and provider information
-- Timing data (requestTime, responseTime, requestDuration, timeToFirstToken)
-- Organization and product IDs
-- Operation metadata (costType: "AI", operationType: "CHAT", taskType: "chat")
+3. **Graceful shutdown**: Signal handling ensures checkpoint is saved before exit
 
-Null values are stripped before sending.
+4. **Tool name mapping**: The `tool.name` attribute from OTLP is mapped to both `taskType` and `operationSubtype` in Revenium payloads (see bridge.py:154-157)
 
-### Kubernetes Dependencies
-
-Both scripts use kubectl to access the OTel collector in the observability namespace:
-- Pod selection: `-l app=otel-collector`
-- Deployment: `deployment/otel-collector`
-- Namespace: `observability`
-
-## API Endpoints
-
-- Production: `https://api.revenium.io/meter/v2/ai/completions`
-- QA: `https://api.qa.revenium.ai/meter/v2/ai/completions`
-
-The QA endpoint is used in ark_otel_to_revenium_poc.py.
+5. **Error handling**: Non-OK HTTP responses from Revenium API are logged but do not crash the bridge; the span is not added to dedupe set so it will retry on next pass
