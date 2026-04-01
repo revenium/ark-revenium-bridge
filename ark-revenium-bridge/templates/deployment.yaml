@@ -31,10 +31,18 @@ spec:
         - name: revenium-bridge
           image: {{ .Values.bridge.image | quote }}
           imagePullPolicy: {{ .Values.bridge.imagePullPolicy | quote }}
+          command: ["/bin/sh"]
+          args:
+            - "-c"
+            - "pip install --no-cache-dir requests && python /app/bridge.py"
           envFrom:
             - secretRef:
                 name: {{ include "ark-revenium-bridge.fullname" . }}-revenium
           env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
             - name: OTEL_TRACE_FILE
               value: {{ .Values.bridge.traceFile | quote }}
             - name: CHECKPOINT_FILE
@@ -48,6 +56,8 @@ spec:
               mountPath: /var/log/otel
             - name: bridge-state
               mountPath: /var/lib/bridge
+            - name: bridge-script
+              mountPath: /app
           resources:
 {{ toYaml .Values.resources.bridge | indent 12 }}
 
@@ -58,6 +68,13 @@ spec:
             items:
               - key: otel-config.yaml
                 path: otel-config.yaml
+        - name: bridge-script
+          configMap:
+            name: {{ include "ark-revenium-bridge.fullname" . }}-bridge-script
+            defaultMode: 0755
+            items:
+              - key: bridge.py
+                path: bridge.py
         - name: otel-spool
           emptyDir: {}
         - name: bridge-state

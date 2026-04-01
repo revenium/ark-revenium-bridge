@@ -8,7 +8,7 @@ collector:
   filePath: /var/log/otel/ark-traces.jsonl
 
 bridge:
-  image: revenium/ark-otel-bridge:local
+  image: python:3.11-slim
   imagePullPolicy: IfNotPresent
   pollIntervalSeconds: "0.5"
   maxDedupeKeys: "10000"
@@ -16,7 +16,7 @@ bridge:
   checkpointFile: /var/lib/bridge/checkpoint.json
 
 revenium:
-  apiUrl: "https://api.dev.hcapp.io/meter/v2/ai/completions"
+  apiUrl: "https://api.revenium.ai/meter/v2/ai/completions"
   orgId: "ark_poc"
   productId: ""
   # For local POC only. Prefer --set revenium.apiKey=... at install time.
