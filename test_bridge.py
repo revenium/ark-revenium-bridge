@@ -2,7 +2,9 @@ import json
 import os
 import re
 import socket
+import shutil
 import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -33,7 +35,29 @@ class FakeClock:
 
 
 bridge.time = FakeClock()
+exec(sys.argv[2])
 bridge.main()
+"""
+
+UNEXPECTED_ERROR_WHILE_SENDING = """
+send = bridge.requests.Session.send
+
+
+def fail_first_record(session, request, **options):
+    if b'"first"' in request.body:
+        raise RuntimeError
+    return send(session, request, **options)
+
+
+bridge.requests.Session.send = fail_first_record
+"""
+
+UNEXPECTED_ERROR_WHILE_CLASSING_A_FAILURE = """
+def fail(error):
+    raise RuntimeError
+
+
+bridge.service_could_not_be_reached = fail
 """
 
 SAMPLE_TRACE = (
@@ -166,6 +190,15 @@ class AnswersWithoutTls(socketserver.BaseRequestHandler):
         self.request.sendall(b"HTTP/1.0 400 Bad Request\r\n\r\n")
 
 
+class ClosesDuringTheTlsHandshake(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            with self.server.tls.wrap_socket(self.request, server_side=True) as connection:
+                connection.recv(65536)
+        except OSError:
+            pass
+
+
 class BridgeTestCase(unittest.TestCase):
     def start_stub(self, **options):
         stub = MeteringStub(**options)
@@ -173,6 +206,18 @@ class BridgeTestCase(unittest.TestCase):
         self.addCleanup(stub.server_close)
         self.addCleanup(stub.shutdown)
         return stub
+
+    def start_server(self, server):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def address_nobody_listens_on(self):
+        nobody_listens = socket.socket()
+        self.addCleanup(nobody_listens.close)
+        nobody_listens.bind(("127.0.0.1", 0))
+        return f"127.0.0.1:{nobody_listens.getsockname()[1]}"
 
     def folder_with_trace(self, trace):
         folder = tempfile.TemporaryDirectory()
@@ -184,11 +229,11 @@ class BridgeTestCase(unittest.TestCase):
         with open(os.path.join(folder, "traces.jsonl"), "a", encoding="utf-8") as trace:
             trace.write(text)
 
-    def start_bridge(self, folder, url, api_key=FIRST_WORD + SECOND_WORD, fake_clock=False, **settings):
+    def start_bridge(self, folder, url, api_key=FIRST_WORD + SECOND_WORD, fake_clock=False, fault="", **settings):
         command = [sys.executable, "-B", BRIDGE]
         poll_interval = "0.01"
         if fake_clock:
-            command = [sys.executable, "-B", "-c", BRIDGE_WITH_A_FAKE_CLOCK, CHART_FOLDER]
+            command = [sys.executable, "-B", "-c", BRIDGE_WITH_A_FAKE_CLOCK, CHART_FOLDER, fault]
             poll_interval = "0.5"
         with tempfile.NamedTemporaryFile(dir=folder, prefix="output-", delete=False) as output:
             process = subprocess.Popen(
@@ -326,6 +371,8 @@ class FailedSendTest(BridgeTestCase):
             "always refused": (400, 3, False),
             "key not accepted": (401, 60, False),
             "key not allowed": (403, 60, False),
+            "address not found": (404, 60, False),
+            "request timed out": (408, 60, False),
             "always a service error": (503, 60, False),
             "never an answer": (NO_ANSWER, 60, False),
             "never an answer through a proxy": (NO_ANSWER, 60, True),
@@ -374,14 +421,126 @@ class FailedSendTest(BridgeTestCase):
 
                 self.assertRegex(output, r"Request failed transactionId=first: the answer cannot be read \(\w+\)")
 
-    def test_a_record_is_not_taken_as_accepted_until_the_whole_answer_is_read(self):
+    def test_a_redirect_is_a_refusal_and_is_not_followed(self):
+        dead_address = self.address_nobody_listens_on()
         cases = {
-            "cut short": (CUT_SHORT, 60),
-            "cannot be decompressed": (UNREADABLE_COMPRESSION, 3),
+            "to an address nobody listens on": Answer(302, {"location": f"http://{dead_address}/meter"}),
+            "temporary, to an address nobody listens on": Answer(307, {"location": f"http://{dead_address}/meter"}),
+            "to a name that does not exist": Answer(302, {"location": "http://meter.invalid/meter"}),
+            "to a scheme that cannot be used": Answer(307, {"location": "ftp://127.0.0.1/meter"}),
+            "to a malformed address": Answer(302, {"location": "http://["}),
+            "to an address that is not text": Answer(307, {"location": "http://\xff"}),
+            "cut short": Answer(302, {"location": f"http://{dead_address}/meter", **CUT_SHORT}),
+            "with no address": Answer(302),
         }
-        for name, (headers, tries) in cases.items():
+        for name, answer in cases.items():
             with self.subTest(name):
-                self.output_after_giving_up(Answer(200, headers, ANSWER_WORD.encode()), tries)
+                output = self.output_after_giving_up(answer, 3)
+
+                self.assertIn(f"[Revenium] ERROR {answer.status} transactionId=first", output)
+
+    def test_the_key_is_not_sent_to_the_address_in_a_redirect(self):
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status):
+                elsewhere = self.start_stub()
+
+                self.output_after_giving_up(Answer(status, {"location": elsewhere.url}), 3)
+
+                self.assertEqual(elsewhere.key_matches, [])
+
+    def test_a_2xx_status_means_recorded_whatever_the_answer_holds(self):
+        cases = {
+            "cut short": Answer(200, CUT_SHORT, ANSWER_WORD.encode()),
+            "cannot be decompressed": Answer(200, UNREADABLE_COMPRESSION, ANSWER_WORD.encode()),
+        }
+        for name, answer in cases.items():
+            with self.subTest(name):
+                stub = self.start_stub(answer_for=fail_first_record(answer))
+                folder = self.folder_with_trace(trace_line(llm_span("first")) + trace_line(llm_span("second")))
+                bridge = self.start_bridge(folder, stub.url, fake_clock=True)
+                wait_until(lambda: "second" in stub.accepted)
+                output = bridge.stop()
+
+                self.assertEqual(stub.posted, ["first", "second"])
+                self.assertIn("OK transactionId=first", output)
+                self.assertNotIn("not recorded", output)
+                self.assertNotIn(NOT_BEING_RECORDED, output)
+
+    def test_an_unexpected_error_does_not_hold_the_record_for_ever(self):
+        cases = {
+            "while sending": (UNEXPECTED_ERROR_WHILE_SENDING, []),
+            "while classing a failure": (UNEXPECTED_ERROR_WHILE_CLASSING_A_FAILURE, ["first"] * 60),
+        }
+        for name, (fault, posted_first) in cases.items():
+            with self.subTest(name):
+                stub = self.start_stub(answer_for=fail_first_record(NO_ANSWER))
+                folder = self.folder_with_trace(trace_line(llm_span("first")) + trace_line(llm_span("second")))
+                bridge = self.start_bridge(folder, stub.url, fake_clock=True, fault=fault)
+                wait_until(lambda: "second" in stub.accepted)
+                output = bridge.stop()
+
+                self.assertEqual(stub.posted, posted_first + ["second"])
+                self.assertEqual(output.count("Request failed transactionId=first (RuntimeError)"), 60)
+                self.assertIn("Giving up on span first: its usage is not recorded.", output)
+
+    def test_records_wait_while_the_address_cannot_be_used(self):
+        cases = {
+            "no scheme": "127.0.0.1/meter",
+            "scheme that cannot be used": "ftp://127.0.0.1/meter",
+            "no host": "http://",
+        }
+        for name, url in cases.items():
+            with self.subTest(name):
+                self.assert_the_record_waits(url)
+
+    def test_records_wait_while_the_proxy_cannot_be_reached(self):
+        self.assert_the_record_waits("http://meter.invalid/meter", http_proxy=f"http://{self.address_nobody_listens_on()}")
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is not installed")
+    def test_records_wait_while_the_certificate_is_not_trusted(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        certificate, key = (os.path.join(folder.name, name) for name in ("certificate.pem", "key.pem"))
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
+             "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", certificate],
+            check=True,
+            capture_output=True,
+        )
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), ClosesDuringTheTlsHandshake)
+        server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.tls.load_cert_chain(certificate, key)
+        self.start_server(server)
+
+        self.assert_the_record_waits(f"https://127.0.0.1:{server.server_address[1]}/meter")
+
+    def assert_the_record_waits(self, url, **settings):
+        folder = self.folder_with_trace(trace_line(llm_span("first")))
+        bridge = self.start_bridge(folder, url, fake_clock=True, **settings)
+        wait_until(lambda: bridge.output().count("Trying again") > 60 or "Giving up" in bridge.output())
+        output = bridge.stop()
+
+        self.assertGreater(output.count("Trying again"), 60)
+        self.assertNotIn("Giving up", output)
+
+    def test_a_shrunk_trace_file_starts_the_pauses_again(self):
+        first_line = trace_line(llm_span("earlier"), llm_span("earlier still"))
+        folder = self.folder_with_trace(first_line + trace_line(llm_span("held")))
+
+        def answer_for(transaction_id, attempt):
+            if transaction_id == "held":
+                if attempt == 5:
+                    with open(os.path.join(folder, "traces.jsonl"), "w", encoding="utf-8") as trace:
+                        trace.write(trace_line(llm_span("new")))
+                return 503
+            return 503 if transaction_id == "new" and attempt == 1 else 200
+
+        stub = self.start_stub(answer_for=answer_for)
+        bridge = self.start_bridge(folder, stub.url, fake_clock=True)
+        wait_until(lambda: "new" in stub.accepted)
+        output = bridge.stop()
+
+        self.assertIn(f"{NOT_BEING_RECORDED}: span new was not accepted. Trying again in 0.5 s.", output)
 
     def output_after_giving_up(self, answer, tries, through_a_proxy=False):
         stub = self.start_stub(answer_for=fail_first_record(answer))
