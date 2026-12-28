@@ -170,6 +170,8 @@ The bridge sends the record again with the same transaction ID, so its usage is 
 | The service, key or address is at fault, or no answer came back | 60, about an hour |
 | Revenium cannot be reached, or no key is set | No limit |
 
+The Helm chart's default key, `REPLACE_ME`, counts as a wrong key, not as no key. Until `revenium.apiKey` is set to a real key, records are given up on after their tries.
+
 A success status means the record was accepted, even if the rest of the answer is damaged. The bridge does not follow redirects, so set `REVENIUM_API_URL` to the address that accepts records.
 
 Pauses between tries grow to one minute, except in the first case, where the record is tried again after one poll interval. When the tries are used up, the bridge logs that the record's usage is not recorded and continues with the next one.
