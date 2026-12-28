@@ -669,10 +669,6 @@ def answer_has_no_usable_status(error: requests.exceptions.RequestException) -> 
     return isinstance(reason, BadStatusLine) and not isinstance(reason, RemoteDisconnected)
 
 
-def answer_cannot_be_read(error: requests.exceptions.RequestException) -> bool:
-    return isinstance(error, requests.exceptions.ContentDecodingError) or answer_has_no_usable_status(error)
-
-
 def unreadable_answer(error: Exception) -> str:
     return f"the answer cannot be read ({type(error).__name__})"
 
@@ -684,11 +680,27 @@ def text_of_failed_answer(answer: requests.Response) -> str:
         return unreadable_answer(e)
 
 
-def wait_for_the_whole_answer(answer: requests.Response) -> None:
-    answer.content
+def was_recorded(answer: requests.Response) -> bool:
+    return answer.ok and not 300 <= answer.status_code < 400
+
+
+class SessionThatFollowsNoRedirect(requests.Session):
+    # allow_redirects=False still parses the new address, which can raise before the status is seen.
+    def get_redirect_target(self, resp: requests.Response) -> None:
+        return None
 
 
 def post_to_revenium(payload: dict, is_retry: bool) -> None:
+    try:
+        send_to_revenium(payload, is_retry)
+    except SendFailed:
+        raise
+    except Exception as e:
+        print(f"[Revenium] Request failed transactionId={payload['transactionId']} ({type(e).__name__})")
+        raise SendFailed(FAILED_ANSWERS_BEFORE_GIVING_UP)
+
+
+def send_to_revenium(payload: dict, is_retry: bool) -> None:
     if not REVENIUM_API_KEY:
         print("[bridge] REVENIUM_METERING_API_KEY is not set: usage is not being recorded.")
         raise SendFailed(NEVER_GIVE_UP)
@@ -703,7 +715,7 @@ def post_to_revenium(payload: dict, is_retry: bool) -> None:
         if not is_retry:
             print(f"[Revenium] Sending payload: {json.dumps(payload, indent=2)}")
 
-        with requests.post(
+        with SessionThatFollowsNoRedirect() as session, session.post(
             REVENIUM_API_URL,
             headers={
                 "x-api-key": REVENIUM_API_KEY,
@@ -714,25 +726,19 @@ def post_to_revenium(payload: dict, is_retry: bool) -> None:
             timeout=10,
             stream=True,
         ) as r:
-            if not r.ok:
+            if not was_recorded(r):
                 detail = "" if is_retry else f": {text_of_failed_answer(r)}"
                 print(f"[Revenium] ERROR {r.status_code} transactionId={transaction_id}{detail}")
                 raise SendFailed(tries_allowed_after_status(r.status_code))
-            wait_for_the_whole_answer(r)
-    except SendFailed:
-        raise
     except requests.exceptions.InvalidJSONError as e:
         print_request_failure(e)
         raise SendFailed(REFUSALS_BEFORE_GIVING_UP)
     except requests.exceptions.RequestException as e:
-        if answer_cannot_be_read(e):
+        if answer_has_no_usable_status(e):
             print(f"[Revenium] Request failed transactionId={transaction_id}: {unreadable_answer(e)}")
             raise SendFailed(REFUSALS_BEFORE_GIVING_UP)
         print_request_failure(e)
         raise SendFailed(NEVER_GIVE_UP if service_could_not_be_reached(e) else FAILED_ANSWERS_BEFORE_GIVING_UP)
-    except Exception as e:
-        print(f"[Revenium] Request failed transactionId={transaction_id} ({type(e).__name__})")
-        raise SendFailed(FAILED_ANSWERS_BEFORE_GIVING_UP)
 
     print(f"[Revenium] OK transactionId={transaction_id} agent={payload.get('agent')} tokens={payload.get('totalTokenCount')}")
 
