@@ -34,5 +34,5 @@ metadata:
   name: {{ include "ark-revenium-bridge.fullname" . }}-bridge-script
   namespace: {{ .Values.namespace }}
 data:
-  bridge.py: |
-{{ .Files.Get "bridge.py" | indent 4 }}
+  bridge.py: |-
+{{ required "bridge.py is missing or empty in the chart folder" (.Files.Get "bridge.py" | trim) | indent 4 }}
