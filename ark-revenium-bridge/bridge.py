@@ -658,6 +658,21 @@ def tries_allowed_after_status(status: int) -> int:
     return REFUSALS_BEFORE_GIVING_UP
 
 
+def refusal_with_an_unreadable_answer(transaction_id: str, status: str, error: Exception) -> SendFailed:
+    print(
+        f"[Revenium] {status} transactionId={transaction_id}: "
+        f"the answer cannot be read ({type(error).__name__})"
+    )
+    return SendFailed(REFUSALS_BEFORE_GIVING_UP)
+
+
+def text_of_failed_answer(answer: requests.Response, transaction_id: str) -> str:
+    try:
+        return answer.text
+    except Exception as e:
+        raise refusal_with_an_unreadable_answer(transaction_id, f"ERROR {answer.status_code}", e)
+
+
 def post_to_revenium(payload: dict, is_retry: bool) -> None:
     if not REVENIUM_API_KEY:
         print("[bridge] REVENIUM_METERING_API_KEY is not set: usage is not being recorded.")
@@ -665,14 +680,14 @@ def post_to_revenium(payload: dict, is_retry: bool) -> None:
 
     transaction_id = payload["transactionId"]
 
-    if not is_retry:
-        print(f"[Revenium] Sending payload: {json.dumps(payload, indent=2)}")
-
     def print_request_failure(error: Exception) -> None:
         detail = "" if is_retry else f": {error}"
         print(f"[Revenium] Request failed transactionId={transaction_id} ({type(error).__name__}){detail}")
 
     try:
+        if not is_retry:
+            print(f"[Revenium] Sending payload: {json.dumps(payload, indent=2)}")
+
         r = requests.post(
             REVENIUM_API_URL,
             headers={
@@ -683,6 +698,16 @@ def post_to_revenium(payload: dict, is_retry: bool) -> None:
             json=payload,
             timeout=10,
         )
+
+        if not r.ok:
+            text = text_of_failed_answer(r, transaction_id)
+            detail = "" if is_retry else f": {text}"
+            print(f"[Revenium] ERROR {r.status_code} transactionId={transaction_id}{detail}")
+            raise SendFailed(tries_allowed_after_status(r.status_code))
+    except SendFailed:
+        raise
+    except requests.exceptions.ContentDecodingError as e:
+        raise refusal_with_an_unreadable_answer(transaction_id, "Request failed", e)
     except requests.exceptions.InvalidJSONError as e:
         print_request_failure(e)
         raise SendFailed(REFUSALS_BEFORE_GIVING_UP)
@@ -692,11 +717,6 @@ def post_to_revenium(payload: dict, is_retry: bool) -> None:
     except Exception as e:
         print(f"[Revenium] Request failed transactionId={transaction_id} ({type(e).__name__})")
         raise SendFailed(FAILED_ANSWERS_BEFORE_GIVING_UP)
-
-    if not r.ok:
-        detail = "" if is_retry else f": {r.text}"
-        print(f"[Revenium] ERROR {r.status_code} transactionId={transaction_id}{detail}")
-        raise SendFailed(tries_allowed_after_status(r.status_code))
 
     print(f"[Revenium] OK transactionId={transaction_id} agent={payload.get('agent')} tokens={payload.get('totalTokenCount')}")
 
