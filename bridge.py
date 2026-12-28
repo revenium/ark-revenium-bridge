@@ -9,7 +9,7 @@ import requests
 # ---- Config -------------------------------------------------
 
 REVENIUM_API_URL = os.getenv("REVENIUM_API_URL", "https://api.revenium.ai/meter/v2/ai/completions")
-REVENIUM_API_KEY = os.getenv("REVENIUM_METERING_API_KEY")
+REVENIUM_API_KEY = os.getenv("REVENIUM_METERING_API_KEY", "").strip()
 ORG_ID = os.getenv("REVENIUM_ORG_ID", "ark_poc")
 PRODUCT_ID = os.getenv("REVENIUM_PRODUCT_ID")  # optional
 APPLICATION_NAME = os.getenv("REVENIUM_APPLICATION_NAME", "ark")
@@ -596,6 +596,15 @@ def build_payload(
     return {k: v for k, v in payload.items() if v is not None}
 
 
+def refuse_characters_no_header_can_carry(api_key: str) -> None:
+    for position, character in enumerate(api_key, start=1):
+        if not "!" <= character <= "~":
+            raise SystemExit(
+                f"[bridge] ERROR: REVENIUM_METERING_API_KEY contains U+{ord(character):04X} at position {position}; "
+                "a key holds only visible ASCII characters."
+            )
+
+
 def post_to_revenium(payload: dict) -> bool:
     if not REVENIUM_API_KEY:
         raise RuntimeError("REVENIUM_METERING_API_KEY is not set")
@@ -675,6 +684,7 @@ def process_otlp_batch(obj: dict, dedupe_set: set, dedupe_list: list) -> list[st
 
 
 def main():
+    refuse_characters_no_header_can_carry(REVENIUM_API_KEY)
     cp = load_checkpoint()
     offset = int(cp.get("offset", 0))
     dedupe = list(cp.get("dedupe", []))
