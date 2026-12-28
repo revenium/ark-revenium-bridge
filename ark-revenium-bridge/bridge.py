@@ -37,6 +37,8 @@ FAILED_ANSWERS_BEFORE_GIVING_UP = 60
 NEVER_GIVE_UP = math.inf
 FIRST_RETRY_DELAY_SECONDS = POLL_INTERVAL_SECONDS or 0.1
 LONGEST_RETRY_DELAY_SECONDS = 60
+# Several times the 10 s limit on each wait, so an address with a few unanswering IPs still counts as unreachable.
+LONGEST_TRY_SECONDS = 60
 STATUSES_NOT_ABOUT_THE_RECORD = {401, 403, 404, 408, 429}
 PROXY_COULD_NOT_CONNECT = "Tunnel connection failed"
 
@@ -50,6 +52,18 @@ def _handle_signal(signum, frame):
 
 signal.signal(signal.SIGINT, _handle_signal)
 signal.signal(signal.SIGTERM, _handle_signal)
+
+
+# Not an Exception, so that no handler inside the HTTP libraries can swallow or rename it.
+class TryTookTooLong(BaseException):
+    pass
+
+
+def _end_the_try(signum, frame):
+    raise TryTookTooLong
+
+
+signal.signal(signal.SIGALRM, _end_the_try)
 
 
 # ---- Provider Normalization ---------------------------------
@@ -676,7 +690,7 @@ def unreadable_answer(error: Exception) -> str:
 def text_of_failed_answer(answer: requests.Response) -> str:
     try:
         return answer.text
-    except Exception as e:
+    except (Exception, TryTookTooLong) as e:
         return unreadable_answer(e)
 
 
@@ -692,12 +706,16 @@ class SessionThatFollowsNoRedirect(requests.Session):
 
 def post_to_revenium(payload: dict, is_retry: bool) -> None:
     try:
+        # Repeats, in case the first alarm lands where Python discards exceptions, such as a finalizer.
+        signal.setitimer(signal.ITIMER_REAL, LONGEST_TRY_SECONDS, LONGEST_TRY_SECONDS)
         send_to_revenium(payload, is_retry)
     except SendFailed:
         raise
-    except Exception as e:
+    except (Exception, TryTookTooLong) as e:
         print(f"[Revenium] Request failed transactionId={payload['transactionId']} ({type(e).__name__})")
         raise SendFailed(FAILED_ANSWERS_BEFORE_GIVING_UP)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 def send_to_revenium(payload: dict, is_retry: bool) -> None:
