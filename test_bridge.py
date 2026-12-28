@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import re
@@ -60,6 +61,11 @@ def fail(error):
 bridge.service_could_not_be_reached = fail
 """
 
+SHORT_LIMITS_ON_A_TRY = """
+bridge.LONGEST_TRY_SECONDS = 0.5
+bridge.FAILED_ANSWERS_BEFORE_GIVING_UP = 4
+"""
+
 SAMPLE_TRACE = (
     '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"abc123","spanId":"span1","name":"test",'
     '"startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000","attributes":['
@@ -79,6 +85,9 @@ REFUSAL = "[bridge] ERROR: REVENIUM_METERING_API_KEY contains U+"
 NOT_BEING_RECORDED = "Usage is not being recorded"
 NO_ANSWER = "close the connection with no answer"
 NO_STATUS = "answer with no status"
+ENDLESS_HEADERS = "send headers a byte at a time and never finish them"
+ENDLESS_CONTINUES = "say 100 Continue and never answer"
+BETWEEN_BYTES_SECONDS = 0.02
 ANSWER_WORD = "clementine"
 UNREADABLE_CHARSET = {"content-type": "text/plain; charset=undefined"}
 UNREADABLE_COMPRESSION = {"content-encoding": "gzip"}
@@ -89,6 +98,7 @@ class Answer(NamedTuple):
     status: int
     headers: dict[str, str] = {}
     body: bytes = b"{}"
+    never_ends: bool = False
 
 
 def words_shown_in(output):
@@ -152,6 +162,7 @@ class MeteringStub(ThreadingHTTPServer):
         self.key_matches = []
         self.posted = []
         self.accepted = []
+        self.closing = threading.Event()
 
     @property
     def url(self):
@@ -170,15 +181,33 @@ class MeteringHandler(BaseHTTPRequestHandler):
         if answer == NO_STATUS:
             self.wfile.write(f"{ANSWER_WORD}\r\n\r\n".encode())
             return
+        if answer == ENDLESS_HEADERS:
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nx-slow: ")
+            self.send_a_byte_at_a_time()
+            return
+        if answer == ENDLESS_CONTINUES:
+            self.send_for_ever(b"HTTP/1.1 100 Continue\r\n\r\n")
+            return
         if not isinstance(answer, Answer):
             answer = Answer(answer)
         if answer.status == 200:
             self.server.accepted.append(transaction_id)
         self.send_response(answer.status)
-        for name, value in {"content-length": str(len(answer.body)), **answer.headers}.items():
+        length = 1_000_000 if answer.never_ends else len(answer.body)
+        for name, value in {"content-length": str(length), **answer.headers}.items():
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(answer.body)
+        if answer.never_ends:
+            self.send_a_byte_at_a_time()
+
+    def send_a_byte_at_a_time(self):
+        self.send_for_ever(b"a")
+
+    def send_for_ever(self, piece):
+        with contextlib.suppress(OSError):
+            while not self.server.closing.wait(BETWEEN_BYTES_SECONDS):
+                self.wfile.write(piece)
 
     def log_message(self, format, *args):
         pass
@@ -205,6 +234,7 @@ class BridgeTestCase(unittest.TestCase):
         threading.Thread(target=stub.serve_forever, daemon=True).start()
         self.addCleanup(stub.server_close)
         self.addCleanup(stub.shutdown)
+        self.addCleanup(stub.closing.set)
         return stub
 
     def start_server(self, server):
@@ -450,6 +480,9 @@ class FailedSendTest(BridgeTestCase):
 
     def test_a_2xx_status_means_recorded_whatever_the_answer_holds(self):
         cases = {
+            "created": Answer(201),
+            "accepted for later": Answer(202),
+            "no content": Answer(204, body=b""),
             "cut short": Answer(200, CUT_SHORT, ANSWER_WORD.encode()),
             "cannot be decompressed": Answer(200, UNREADABLE_COMPRESSION, ANSWER_WORD.encode()),
         }
@@ -542,11 +575,32 @@ class FailedSendTest(BridgeTestCase):
 
         self.assertIn(f"{NOT_BEING_RECORDED}: span new was not accepted. Trying again in 0.5 s.", output)
 
-    def output_after_giving_up(self, answer, tries, through_a_proxy=False):
+    def test_a_try_that_receives_headers_without_end_is_stopped_and_tried_again(self):
+        cases = {
+            "headers a byte at a time": (ENDLESS_HEADERS, False),
+            "headers a byte at a time through a proxy": (ENDLESS_HEADERS, True),
+            "100 Continue without end": (ENDLESS_CONTINUES, False),
+        }
+        for name, (answer, through_a_proxy) in cases.items():
+            with self.subTest(name):
+                output = self.output_after_giving_up(answer, 4, through_a_proxy, fault=SHORT_LIMITS_ON_A_TRY)
+
+                self.assertEqual(output.count("Request failed transactionId=first (TryTookTooLong)"), 4)
+
+    def test_a_failed_answer_whose_body_never_ends_is_stopped_and_its_status_decides_the_tries(self):
+        for status, tries in ((400, 3), (302, 3), (401, 4), (503, 4)):
+            with self.subTest(status):
+                answer = Answer(status, body=ANSWER_WORD.encode(), never_ends=True)
+
+                output = self.output_after_giving_up(answer, tries, fault=SHORT_LIMITS_ON_A_TRY)
+
+                self.assertIn(f"ERROR {status} transactionId=first: the answer cannot be read (TryTookTooLong)", output)
+
+    def output_after_giving_up(self, answer, tries, through_a_proxy=False, fault=""):
         stub = self.start_stub(answer_for=fail_first_record(answer))
         folder = self.folder_with_trace(trace_line(llm_span("first")) + trace_line(llm_span("second")))
         settings = {"http_proxy": stub.url} if through_a_proxy else {}
-        bridge = self.start_bridge(folder, stub.url, fake_clock=True, **settings)
+        bridge = self.start_bridge(folder, stub.url, fake_clock=True, fault=fault, **settings)
         wait_until(lambda: "second" in stub.accepted)
         output = bridge.stop()
 
