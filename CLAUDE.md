@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 This project is an **OpenTelemetry-to-Revenium bridge** designed to meter AI/LLM token usage for the Ark platform. It consists of:
 
-1. **Python bridge script** (`bridge.py`) - Tail-reads OpenTelemetry trace files and forwards LLM usage metrics to Revenium's metering API
+1. **Python bridge script** (`ark-revenium-bridge/bridge.py`) - Tail-reads OpenTelemetry trace files and forwards LLM usage metrics to Revenium's metering API
 2. **Helm chart** (`ark-revenium-bridge/`) - Deploys a sidecar pod with both an OTEL Collector and the bridge script
 
 ### Architecture
@@ -23,7 +23,7 @@ The two containers share a volume (`otel-spool`) for the trace file, and the bri
 
 ```bash
 # Run locally (requires Python 3.11+)
-python bridge.py
+python ark-revenium-bridge/bridge.py
 
 # Install dependencies (only 'requests' is required)
 pip install requests
@@ -110,7 +110,8 @@ kubectl logs -n observability -l app.kubernetes.io/name=ark-revenium-bridge -c o
 **Key Files:**
 - `values.yaml`: Configuration for collector settings, bridge settings, Revenium API credentials
 - `templates/deployment.yaml`: Defines the sidecar pod with both containers and shared volumes
-- `templates/configmap.yaml`: OTEL Collector configuration (OTLP receiver → batch processor → file exporter)
+- `templates/configmap.yaml`: OTEL Collector configuration (OTLP receiver → batch processor → file exporter), and the bridge script config map, filled from `bridge.py` in the chart folder
+- `bridge.py`: The bridge script, the only copy
 - `templates/secret.yaml`: Stores Revenium API credentials as Kubernetes secrets
 
 **Important Configuration:**
