@@ -254,6 +254,8 @@ curl -X POST http://localhost:4318/v1/traces \
 
 ### Running Tests Locally
 
+`python -m unittest` runs the tests.
+
 Create a test trace file:
 
 ```bash
