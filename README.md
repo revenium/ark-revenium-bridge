@@ -166,7 +166,7 @@ The bridge sends the record again with the same transaction ID, so its usage is 
 
 | What happened | Tries |
 |---------------|-------|
-| Revenium refused the record, or its answer cannot be read | 3 |
+| Revenium refused the record, or its answer makes no sense | 3 |
 | The service, key or address is at fault, or no answer came back | 60, about an hour |
 | Revenium cannot be reached, or no key is set | No limit |
 
