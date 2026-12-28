@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import nullcontext, redirect_stdout
 from datetime import datetime, timezone
+from http.client import BadStatusLine, RemoteDisconnected
 from itertools import islice
 import requests
 import urllib3
@@ -658,19 +659,33 @@ def tries_allowed_after_status(status: int) -> int:
     return REFUSALS_BEFORE_GIVING_UP
 
 
-def refusal_with_an_unreadable_answer(transaction_id: str, status: str, error: Exception) -> SendFailed:
-    print(
-        f"[Revenium] {status} transactionId={transaction_id}: "
-        f"the answer cannot be read ({type(error).__name__})"
-    )
-    return SendFailed(REFUSALS_BEFORE_GIVING_UP)
+def answer_has_no_usable_status(error: requests.exceptions.RequestException) -> bool:
+    cause = error.args[0] if error.args else None
+    if isinstance(cause, urllib3.exceptions.MaxRetryError):
+        cause = cause.reason
+    if not isinstance(cause, (urllib3.exceptions.ProtocolError, urllib3.exceptions.ProxyError)):
+        return False
+    reason = cause.args[-1]
+    return isinstance(reason, BadStatusLine) and not isinstance(reason, RemoteDisconnected)
 
 
-def text_of_failed_answer(answer: requests.Response, transaction_id: str) -> str:
+def answer_cannot_be_read(error: requests.exceptions.RequestException) -> bool:
+    return isinstance(error, requests.exceptions.ContentDecodingError) or answer_has_no_usable_status(error)
+
+
+def unreadable_answer(error: Exception) -> str:
+    return f"the answer cannot be read ({type(error).__name__})"
+
+
+def text_of_failed_answer(answer: requests.Response) -> str:
     try:
         return answer.text
     except Exception as e:
-        raise refusal_with_an_unreadable_answer(transaction_id, f"ERROR {answer.status_code}", e)
+        return unreadable_answer(e)
+
+
+def wait_for_the_whole_answer(answer: requests.Response) -> None:
+    answer.content
 
 
 def post_to_revenium(payload: dict, is_retry: bool) -> None:
@@ -688,7 +703,7 @@ def post_to_revenium(payload: dict, is_retry: bool) -> None:
         if not is_retry:
             print(f"[Revenium] Sending payload: {json.dumps(payload, indent=2)}")
 
-        r = requests.post(
+        with requests.post(
             REVENIUM_API_URL,
             headers={
                 "x-api-key": REVENIUM_API_KEY,
@@ -697,21 +712,22 @@ def post_to_revenium(payload: dict, is_retry: bool) -> None:
             },
             json=payload,
             timeout=10,
-        )
-
-        if not r.ok:
-            text = text_of_failed_answer(r, transaction_id)
-            detail = "" if is_retry else f": {text}"
-            print(f"[Revenium] ERROR {r.status_code} transactionId={transaction_id}{detail}")
-            raise SendFailed(tries_allowed_after_status(r.status_code))
+            stream=True,
+        ) as r:
+            if not r.ok:
+                detail = "" if is_retry else f": {text_of_failed_answer(r)}"
+                print(f"[Revenium] ERROR {r.status_code} transactionId={transaction_id}{detail}")
+                raise SendFailed(tries_allowed_after_status(r.status_code))
+            wait_for_the_whole_answer(r)
     except SendFailed:
         raise
-    except requests.exceptions.ContentDecodingError as e:
-        raise refusal_with_an_unreadable_answer(transaction_id, "Request failed", e)
     except requests.exceptions.InvalidJSONError as e:
         print_request_failure(e)
         raise SendFailed(REFUSALS_BEFORE_GIVING_UP)
     except requests.exceptions.RequestException as e:
+        if answer_cannot_be_read(e):
+            print(f"[Revenium] Request failed transactionId={transaction_id}: {unreadable_answer(e)}")
+            raise SendFailed(REFUSALS_BEFORE_GIVING_UP)
         print_request_failure(e)
         raise SendFailed(NEVER_GIVE_UP if service_could_not_be_reached(e) else FAILED_ANSWERS_BEFORE_GIVING_UP)
     except Exception as e:
