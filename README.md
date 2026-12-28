@@ -166,9 +166,11 @@ The bridge sends the record again with the same transaction ID, so its usage is 
 
 | What happened | Tries |
 |---------------|-------|
-| Revenium refused the record, or its answer makes no sense | 3 |
+| Revenium refused or redirected the record, or its answer makes no sense | 3 |
 | The service, key or address is at fault, or no answer came back | 60, about an hour |
 | Revenium cannot be reached, or no key is set | No limit |
+
+A success status means the record was accepted, even if the rest of the answer is damaged. The bridge does not follow redirects, so set `REVENIUM_API_URL` to the address that accepts records.
 
 Pauses between tries grow to one minute, except in the first case, where the record is tried again after one poll interval. When the tries are used up, the bridge logs that the record's usage is not recorded and continues with the next one.
 
