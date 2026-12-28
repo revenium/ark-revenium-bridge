@@ -596,6 +596,17 @@ class FailedSendTest(BridgeTestCase):
 
                 self.assertIn(f"ERROR {status} transactionId=first: the answer cannot be read (TryTookTooLong)", output)
 
+    def test_the_time_limit_of_a_finished_try_does_not_stop_the_bridge_later(self):
+        stub = self.start_stub()
+        folder = self.folder_with_trace(trace_line(llm_span("first")))
+        bridge = self.start_bridge(folder, stub.url, fake_clock=True, fault=SHORT_LIMITS_ON_A_TRY)
+        wait_until(lambda: "OK transactionId=first" in bridge.output())
+        time.sleep(QUIET_SECONDS * 3)
+        ended = bridge.has_ended()
+        bridge.stop()
+
+        self.assertFalse(ended)
+
     def output_after_giving_up(self, answer, tries, through_a_proxy=False, fault=""):
         stub = self.start_stub(answer_for=fail_first_record(answer))
         folder = self.folder_with_trace(trace_line(llm_span("first")) + trace_line(llm_span("second")))
