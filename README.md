@@ -23,7 +23,7 @@ Metering bridge for the Ark platform that converts OpenTelemetry traces to Reven
 This bridge is specifically designed for the Ark platform to meter AI/LLM usage through Revenium. It processes OpenTelemetry traces from Ark agents and tools, extracting token usage metrics and forwarding them to Revenium for billing and analytics.
 
 **Components:**
-- **Python bridge script** (`bridge.py`) - Continuously monitors OTEL trace files and forwards LLM usage metrics to Revenium's API
+- **Python bridge script** (`ark-revenium-bridge/bridge.py`) - Continuously monitors OTEL trace files and forwards LLM usage metrics to Revenium's API
 - **Helm chart** (`ark-revenium-bridge/`) - Deploys the bridge as a Kubernetes sidecar alongside an OpenTelemetry Collector
 
 ### How It Works
@@ -61,7 +61,7 @@ export REVENIUM_ORG_ID="ark_poc"
 export OTEL_TRACE_FILE="/path/to/ark-traces.jsonl"
 
 # Run the bridge
-python bridge.py
+python ark-revenium-bridge/bridge.py
 ```
 
 ### Kubernetes Deployment
@@ -254,7 +254,7 @@ curl -X POST http://localhost:4318/v1/traces \
 
 ### Running Tests Locally
 
-`python -m unittest` runs the tests.
+`python -m unittest` runs the tests. The chart tests need Helm and are skipped without it.
 
 Create a test trace file:
 
@@ -268,7 +268,7 @@ EOF
 export OTEL_TRACE_FILE=/tmp/test-traces.jsonl
 export CHECKPOINT_FILE=/tmp/checkpoint.json
 export REVENIUM_METERING_API_KEY=test-key
-python bridge.py
+python ark-revenium-bridge/bridge.py
 ```
 
 ### Code Structure

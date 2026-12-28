@@ -7,7 +7,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-BRIDGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge.py")
+BRIDGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ark-revenium-bridge", "bridge.py")
 
 SAMPLE_TRACE = (
     '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"abc123","spanId":"span1","name":"test",'

@@ -10,7 +10,7 @@ WORKDIR /app
 RUN pip install --no-cache-dir requests
 
 # Copy your bridge script
-COPY bridge.py /app/bridge.py
+COPY ark-revenium-bridge/bridge.py /app/bridge.py
 
 # Non-root user (nice for client clusters too)
 RUN useradd -u 10001 -m appuser && chown -R appuser:appuser /app
