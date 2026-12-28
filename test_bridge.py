@@ -54,9 +54,11 @@ STILL_RUNNING = "still running"
 REFUSAL = "[bridge] ERROR: REVENIUM_METERING_API_KEY contains U+"
 NOT_BEING_RECORDED = "Usage is not being recorded"
 NO_ANSWER = "close the connection with no answer"
+NO_STATUS = "answer with no status"
 ANSWER_WORD = "clementine"
 UNREADABLE_CHARSET = {"content-type": "text/plain; charset=undefined"}
 UNREADABLE_COMPRESSION = {"content-encoding": "gzip"}
+CUT_SHORT = {"content-length": "100"}
 
 
 class Answer(NamedTuple):
@@ -141,14 +143,16 @@ class MeteringHandler(BaseHTTPRequestHandler):
         answer = self.server.answer_for(transaction_id, Counter(self.server.posted)[transaction_id])
         if answer == NO_ANSWER:
             return
+        if answer == NO_STATUS:
+            self.wfile.write(f"{ANSWER_WORD}\r\n\r\n".encode())
+            return
         if not isinstance(answer, Answer):
             answer = Answer(answer)
         if answer.status == 200:
             self.server.accepted.append(transaction_id)
         self.send_response(answer.status)
-        for name, value in answer.headers.items():
+        for name, value in {"content-length": str(len(answer.body)), **answer.headers}.items():
             self.send_header(name, value)
-        self.send_header("content-length", str(len(answer.body)))
         self.end_headers()
         self.wfile.write(answer.body)
 
@@ -347,28 +351,52 @@ class FailedSendTest(BridgeTestCase):
 
                 self.assertEqual(after_restart.posted, ["third"])
 
-    def test_an_answer_that_cannot_be_read_counts_as_a_refusal(self):
+    def test_the_status_decides_the_tries_when_the_rest_of_the_answer_cannot_be_read(self):
         cases = {
-            "refusal in an unknown character set": (400, UNREADABLE_CHARSET),
-            "key error in an unknown character set": (403, UNREADABLE_CHARSET),
-            "service error in an unknown character set": (503, UNREADABLE_CHARSET),
-            "refusal that cannot be decompressed": (400, UNREADABLE_COMPRESSION),
+            "key not accepted, unknown character set": (401, UNREADABLE_CHARSET, 60),
+            "key not allowed, unknown character set": (403, UNREADABLE_CHARSET, 60),
+            "service error, unknown character set": (503, UNREADABLE_CHARSET, 60),
+            "service error that cannot be decompressed": (503, UNREADABLE_COMPRESSION, 60),
+            "refusal, unknown character set": (400, UNREADABLE_CHARSET, 3),
+            "refusal that cannot be decompressed": (400, UNREADABLE_COMPRESSION, 3),
+            "refusal that is cut short": (400, CUT_SHORT, 3),
         }
-        for name, (status, headers) in cases.items():
+        for name, (status, headers, tries) in cases.items():
             with self.subTest(name):
-                unreadable = Answer(status, headers, ANSWER_WORD.encode())
-                stub = self.start_stub(answer_for=fail_first_record(unreadable))
-                folder = self.folder_with_trace(trace_line(llm_span("first")) + trace_line(llm_span("second")))
-                bridge = self.start_bridge(folder, stub.url, fake_clock=True)
-                wait_until(lambda: "second" in stub.accepted)
-                output = bridge.stop()
+                output = self.output_after_giving_up(Answer(status, headers, ANSWER_WORD.encode()), tries)
 
-                self.assertEqual(Counter(stub.posted), {"first": 3, "second": 1})
-                self.assertEqual(len(re.findall(r"transactionId=first: the answer cannot be read \(\w+\)", output)), 3)
-                self.assertEqual(output.count(f"{NOT_BEING_RECORDED}: span first"), 2)
-                self.assertIn("Giving up on span first: its usage is not recorded.", output)
-                self.assertNotIn(ANSWER_WORD, output)
-                self.assertNotIn("Traceback", output)
+                self.assertRegex(output, rf"ERROR {status} transactionId=first: the answer cannot be read \(\w+\)")
+
+    def test_an_answer_with_no_usable_status_counts_as_a_refusal(self):
+        for through_a_proxy in (False, True):
+            with self.subTest(through_a_proxy=through_a_proxy):
+                output = self.output_after_giving_up(NO_STATUS, 3, through_a_proxy)
+
+                self.assertRegex(output, r"Request failed transactionId=first: the answer cannot be read \(\w+\)")
+
+    def test_a_record_is_not_taken_as_accepted_until_the_whole_answer_is_read(self):
+        cases = {
+            "cut short": (CUT_SHORT, 60),
+            "cannot be decompressed": (UNREADABLE_COMPRESSION, 3),
+        }
+        for name, (headers, tries) in cases.items():
+            with self.subTest(name):
+                self.output_after_giving_up(Answer(200, headers, ANSWER_WORD.encode()), tries)
+
+    def output_after_giving_up(self, answer, tries, through_a_proxy=False):
+        stub = self.start_stub(answer_for=fail_first_record(answer))
+        folder = self.folder_with_trace(trace_line(llm_span("first")) + trace_line(llm_span("second")))
+        settings = {"http_proxy": stub.url} if through_a_proxy else {}
+        bridge = self.start_bridge(folder, stub.url, fake_clock=True, **settings)
+        wait_until(lambda: "second" in stub.accepted)
+        output = bridge.stop()
+
+        self.assertEqual(Counter(stub.posted), {"first": tries, "second": 1})
+        self.assertEqual(output.count(f"{NOT_BEING_RECORDED}: span first"), tries - 1)
+        self.assertIn("Giving up on span first: its usage is not recorded.", output)
+        self.assertNotIn(ANSWER_WORD, output)
+        self.assertNotIn("Traceback", output)
+        return output
 
     def test_an_accepted_record_is_not_sent_again_when_its_answer_has_an_unknown_character_set(self):
         stub = self.start_stub(answer_for=lambda transaction_id, _: Answer(200, UNREADABLE_CHARSET))
