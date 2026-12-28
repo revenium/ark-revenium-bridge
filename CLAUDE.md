@@ -110,7 +110,7 @@ kubectl logs -n observability -l app.kubernetes.io/name=ark-revenium-bridge -c o
 
      | Result of a send | Tries | Pause between tries |
      |---|---|---|
-     | Record refused (any other 4xx, or it cannot be written as JSON) | 3 | One poll interval |
+     | Record refused (any other 4xx, or it cannot be written as JSON), or a failed send whose answer cannot be read, whatever its status | 3 | One poll interval |
      | 401, 403, 404, 408, 429, any 5xx, no complete answer, or any other failure | 60 | Doubles from one poll interval, up to 60 s |
      | Service cannot be reached (no connection, certificate not trusted, bad address), or no key set | No limit | Doubles from one poll interval, up to 60 s |
 
@@ -141,4 +141,4 @@ kubectl logs -n observability -l app.kubernetes.io/name=ark-revenium-bridge -c o
 
 4. **Tool name mapping**: The `tool.name` attribute from OTLP is mapped to both `taskType` and `operationSubtype` in Revenium payloads (see bridge.py:154-157)
 
-5. **Error handling**: A failed send holds the bridge at that record. It is sent again, with the same transaction ID, until it is accepted or its tries are used up: 3 when it is refused, 60 for service, key or address errors and missing answers, no limit while the service cannot be reached. The bridge then logs that the record's usage is not recorded and moves on
+5. **Error handling**: A failed send holds the bridge at that record. It is sent again, with the same transaction ID, until it is accepted or its tries are used up: 3 when it is refused or the answer cannot be read, 60 for service, key or address errors and missing answers, no limit while the service cannot be reached. The bridge then logs that the record's usage is not recorded and moves on

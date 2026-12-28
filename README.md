@@ -166,11 +166,11 @@ The bridge sends the record again with the same transaction ID, so its usage is 
 
 | What happened | Tries |
 |---------------|-------|
-| Revenium refused the record | 3 |
+| Revenium refused the record, or its answer cannot be read | 3 |
 | The service, key or address is at fault, or no answer came back | 60, about an hour |
 | Revenium cannot be reached, or no key is set | No limit |
 
-Pauses between tries grow to one minute, except for a refused record, which is tried again after one poll interval. When the tries are used up, the bridge logs that the record's usage is not recorded and continues with the next one.
+Pauses between tries grow to one minute, except in the first case, where the record is tried again after one poll interval. When the tries are used up, the bridge logs that the record's usage is not recorded and continues with the next one.
 
 Records that are still waiting are kept only in the trace file. Replacing the pod removes that file, and those records are lost.
 
