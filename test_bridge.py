@@ -2,6 +2,7 @@ import json
 import os
 import re
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import time
 import unittest
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NamedTuple
 
 CHART_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ark-revenium-bridge")
 BRIDGE = os.path.join(CHART_FOLDER, "bridge.py")
@@ -52,6 +54,15 @@ STILL_RUNNING = "still running"
 REFUSAL = "[bridge] ERROR: REVENIUM_METERING_API_KEY contains U+"
 NOT_BEING_RECORDED = "Usage is not being recorded"
 NO_ANSWER = "close the connection with no answer"
+ANSWER_WORD = "clementine"
+UNREADABLE_CHARSET = {"content-type": "text/plain; charset=undefined"}
+UNREADABLE_COMPRESSION = {"content-encoding": "gzip"}
+
+
+class Answer(NamedTuple):
+    status: int
+    headers: dict[str, str] = {}
+    body: bytes = b"{}"
 
 
 def words_shown_in(output):
@@ -65,13 +76,19 @@ def words_shown_in(output):
     ]
 
 
-def llm_span(span_id, start_time="1700000000000000000"):
+def llm_span(span_id, start_time="1700000000000000000", token_counts=None):
     return {
         "traceId": "abc123",
         "spanId": span_id,
         "startTimeUnixNano": start_time,
         "endTimeUnixNano": "1700000001000000000",
-        "attributes": [{"key": "openinference.span.kind", "value": {"stringValue": "LLM"}}],
+        "attributes": [
+            {"key": "openinference.span.kind", "value": {"stringValue": "LLM"}},
+            *(
+                {"key": f"gen_ai.usage.{kind}_tokens", "value": {"intValue": count}}
+                for kind, count in (token_counts or {}).items()
+            ),
+        ],
     }
 
 
@@ -89,6 +106,10 @@ def fail_first_record(answer, times=None):
         return answer if failing else 200
 
     return answer_for
+
+
+def pauses_in(output):
+    return re.findall(r"Trying again in (\S+) s\.", output)
 
 
 def wait_until(condition):
@@ -120,15 +141,25 @@ class MeteringHandler(BaseHTTPRequestHandler):
         answer = self.server.answer_for(transaction_id, Counter(self.server.posted)[transaction_id])
         if answer == NO_ANSWER:
             return
-        if answer == 200:
+        if not isinstance(answer, Answer):
+            answer = Answer(answer)
+        if answer.status == 200:
             self.server.accepted.append(transaction_id)
-        self.send_response(answer)
-        self.send_header("content-length", "2")
+        self.send_response(answer.status)
+        for name, value in answer.headers.items():
+            self.send_header(name, value)
+        self.send_header("content-length", str(len(answer.body)))
         self.end_headers()
-        self.wfile.write(b"{}")
+        self.wfile.write(answer.body)
 
     def log_message(self, format, *args):
         pass
+
+
+class AnswersWithoutTls(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.recv(65536)
+        self.request.sendall(b"HTTP/1.0 400 Bad Request\r\n\r\n")
 
 
 class BridgeTestCase(unittest.TestCase):
@@ -289,6 +320,8 @@ class FailedSendTest(BridgeTestCase):
     def test_a_record_that_never_succeeds_does_not_hold_back_later_records(self):
         cases = {
             "always refused": (400, 3, False),
+            "key not accepted": (401, 60, False),
+            "key not allowed": (403, 60, False),
             "always a service error": (503, 60, False),
             "never an answer": (NO_ANSWER, 60, False),
             "never an answer through a proxy": (NO_ANSWER, 60, True),
@@ -313,6 +346,81 @@ class FailedSendTest(BridgeTestCase):
                 bridge.stop()
 
                 self.assertEqual(after_restart.posted, ["third"])
+
+    def test_an_answer_that_cannot_be_read_counts_as_a_refusal(self):
+        cases = {
+            "refusal in an unknown character set": (400, UNREADABLE_CHARSET),
+            "key error in an unknown character set": (403, UNREADABLE_CHARSET),
+            "service error in an unknown character set": (503, UNREADABLE_CHARSET),
+            "refusal that cannot be decompressed": (400, UNREADABLE_COMPRESSION),
+        }
+        for name, (status, headers) in cases.items():
+            with self.subTest(name):
+                unreadable = Answer(status, headers, ANSWER_WORD.encode())
+                stub = self.start_stub(answer_for=fail_first_record(unreadable))
+                folder = self.folder_with_trace(trace_line(llm_span("first")) + trace_line(llm_span("second")))
+                bridge = self.start_bridge(folder, stub.url, fake_clock=True)
+                wait_until(lambda: "second" in stub.accepted)
+                output = bridge.stop()
+
+                self.assertEqual(Counter(stub.posted), {"first": 3, "second": 1})
+                self.assertEqual(len(re.findall(r"transactionId=first: the answer cannot be read \(\w+\)", output)), 3)
+                self.assertEqual(output.count(f"{NOT_BEING_RECORDED}: span first"), 2)
+                self.assertIn("Giving up on span first: its usage is not recorded.", output)
+                self.assertNotIn(ANSWER_WORD, output)
+                self.assertNotIn("Traceback", output)
+
+    def test_an_accepted_record_is_not_sent_again_when_its_answer_has_an_unknown_character_set(self):
+        stub = self.start_stub(answer_for=lambda transaction_id, _: Answer(200, UNREADABLE_CHARSET))
+        folder = self.folder_with_trace(trace_line(llm_span("first")) + trace_line(llm_span("second")))
+        bridge = self.start_bridge(folder, stub.url)
+        wait_until(lambda: "second" in stub.accepted)
+        time.sleep(QUIET_SECONDS)
+        bridge.stop()
+
+        self.assertEqual(stub.posted, ["first", "second"])
+
+    def test_a_record_that_cannot_be_written_does_not_hold_back_the_rest(self):
+        longest_number_python_reads = "9" * 4300
+        counts_with_a_longer_total = {"input": longest_number_python_reads, "output": longest_number_python_reads}
+        stub = self.start_stub()
+        folder = self.folder_with_trace(
+            trace_line(llm_span("first", token_counts=counts_with_a_longer_total)) + trace_line(llm_span("second"))
+        )
+        bridge = self.start_bridge(folder, stub.url, fake_clock=True)
+        wait_until(lambda: "second" in stub.accepted)
+        output = bridge.stop()
+
+        self.assertEqual(stub.posted, ["second"])
+        self.assertIn("Giving up on span first: its usage is not recorded.", output)
+        self.assertNotIn("Traceback", output)
+
+    def test_an_address_that_answers_without_tls_does_not_hold_the_record_for_ever(self):
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), AnswersWithoutTls)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        folder = self.folder_with_trace(trace_line(llm_span("first")))
+        bridge = self.start_bridge(folder, f"https://127.0.0.1:{server.server_address[1]}/meter", fake_clock=True)
+        wait_until(lambda: "Giving up" in bridge.output())
+        output = bridge.stop()
+
+        self.assertEqual(output.count("Request failed transactionId=first (SSLError)"), 60)
+        self.assertIn("Giving up on span first: its usage is not recorded.", output)
+
+    def test_pauses_stay_at_one_poll_interval_while_a_record_is_refused(self):
+        self.assertEqual(self.pauses_until_given_up(400), ["0.5"] * 2)
+
+    def test_pauses_grow_to_one_minute_while_the_service_fails(self):
+        growing = ["0.5", "1", "2", "4", "8", "16", "32"]
+        self.assertEqual(self.pauses_until_given_up(503), growing + ["60"] * (59 - len(growing)))
+
+    def pauses_until_given_up(self, status):
+        stub = self.start_stub(answer_for=fail_first_record(status))
+        folder = self.folder_with_trace(trace_line(llm_span("first")))
+        bridge = self.start_bridge(folder, stub.url, fake_clock=True)
+        wait_until(lambda: "Giving up" in bridge.output())
+        return pauses_in(bridge.stop())
 
     def test_records_wait_while_the_service_cannot_be_reached(self):
         with socket.socket() as nobody_listens:
