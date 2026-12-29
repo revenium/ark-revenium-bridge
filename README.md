@@ -183,6 +183,14 @@ The Helm deployment creates a pod with two containers sharing volumes:
 | Status code 2 | `stopReason: "ERROR"` | OTLP error status |
 | Status code 0, 1 | `stopReason: "END"` | Success or unset |
 
+### Cache Tokens
+
+As of December 28, 2026 (Ark v0.2.1), cache tokens are not counted correctly for model calls made by Ark's built-in completions engine, which runs agents that have no `executionEngine` set. Ark does not include cache read or cache write counts in the traces it sends for those calls.
+
+The bridge records both counts as zero, and any cached tokens included in the input count are priced as ordinary input. The cost shown in Revenium can be too high for calls that read from the cache and too low for calls that write to it.
+
+This note is only about the built-in engine. It does not mean that usage from Ark's separate executor add-ons is counted correctly.
+
 ### Operation Type Detection
 
 - **CHAT**: Default for LLM spans, `/chat/completions` endpoints
