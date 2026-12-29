@@ -494,6 +494,13 @@ class FailedSendTest(BridgeTestCase):
 
                 self.assertEqual(elsewhere.key_matches, [])
 
+    def test_a_status_outside_2xx_does_not_mean_recorded(self):
+        for status, tries in ((103, 3), (600, 60)):
+            with self.subTest(status):
+                output = self.output_after_giving_up(Answer(status), tries)
+
+                self.assertIn(f"[Revenium] ERROR {status} transactionId=first", output)
+
     def test_a_2xx_status_means_recorded_whatever_the_answer_holds(self):
         cases = {
             "created": Answer(201),
