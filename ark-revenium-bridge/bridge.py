@@ -695,7 +695,7 @@ def text_of_failed_answer(answer: requests.Response) -> str:
 
 
 def was_recorded(answer: requests.Response) -> bool:
-    return answer.ok and not 300 <= answer.status_code < 400
+    return 200 <= answer.status_code < 300
 
 
 class SessionThatFollowsNoRedirect(requests.Session):
