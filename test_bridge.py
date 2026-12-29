@@ -259,6 +259,10 @@ class BridgeTestCase(unittest.TestCase):
         with open(os.path.join(folder, "traces.jsonl"), "a", encoding="utf-8") as trace:
             trace.write(text)
 
+    def replace_trace(self, folder, text):
+        with open(os.path.join(folder, "traces.jsonl"), "w", encoding="utf-8") as trace:
+            trace.write(text)
+
     def start_bridge(self, folder, url, api_key=FIRST_WORD + SECOND_WORD, fake_clock=False, fault="", **settings):
         command = [sys.executable, "-B", BRIDGE]
         poll_interval = "0.01"
@@ -563,8 +567,7 @@ class FailedSendTest(BridgeTestCase):
         def answer_for(transaction_id, attempt):
             if transaction_id == "held":
                 if attempt == 5:
-                    with open(os.path.join(folder, "traces.jsonl"), "w", encoding="utf-8") as trace:
-                        trace.write(trace_line(llm_span("new")))
+                    self.replace_trace(folder, trace_line(llm_span("new")))
                 return 503
             return 503 if transaction_id == "new" and attempt == 1 else 200
 
@@ -574,6 +577,36 @@ class FailedSendTest(BridgeTestCase):
         output = bridge.stop()
 
         self.assertIn(f"{NOT_BEING_RECORDED}: span new was not accepted. Trying again in 0.5 s.", output)
+
+    def test_a_replaced_trace_file_does_not_pass_its_tries_to_another_record(self):
+        cases = {
+            "the held line was the first": "",
+            "the new file already reaches the saved position": trace_line(llm_span("earlier")),
+        }
+        for name, lines_before in cases.items():
+            for status, tries in ((400, 3), (503, 60)):
+                with self.subTest(name, status=status):
+                    folder = self.folder_with_trace(lines_before + trace_line(llm_span("held")))
+
+                    def answer_for(transaction_id, attempt):
+                        if transaction_id == "held" and attempt == tries - 1:
+                            self.replace_trace(folder, lines_before + trace_line(llm_span("new")))
+                        if transaction_id == "held" or (transaction_id == "new" and attempt < tries):
+                            return status
+                        return 200
+
+                    stub = self.start_stub(answer_for=answer_for)
+                    bridge = self.start_bridge(folder, stub.url, fake_clock=True)
+                    wait_until(lambda: "new" in stub.accepted or "Giving up" in bridge.output())
+                    output = bridge.stop()
+
+                    self.assertEqual(stub.posted.count("held"), tries - 1)
+                    self.assertEqual(stub.posted.count("new"), tries)
+                    self.assertIn("new", stub.accepted)
+                    self.assertNotIn("Giving up", output)
+                    self.assertIn(
+                        f"{NOT_BEING_RECORDED}: span new was not accepted. Trying again in 0.5 s.", output
+                    )
 
     def test_a_try_that_receives_headers_without_end_is_stopped_and_tried_again(self):
         cases = {
