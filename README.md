@@ -36,7 +36,7 @@ Ark Agents/Tools → OTLP/HTTP → OTEL Collector → JSONL File → Bridge → 
 1. Ark agents and tools send OTLP traces to the collector (HTTP port 4318)
 2. Collector batches and exports traces to a local JSONL file
 3. Bridge continuously tail-reads the file, extracts LLM spans, and posts metrics to Revenium
-4. Checkpointing ensures no duplicate metering across restarts
+4. Progress is saved after each record, so a restart does not send accepted records again
 
 The bridge specifically looks for spans with `openinference.span.kind == "LLM"` and extracts Ark-specific metadata like agent names and tool names for proper attribution in Revenium.
 
@@ -151,13 +151,32 @@ The Helm deployment creates a pod with two containers sharing volumes:
 ### Bridge Processing Flow
 
 1. **Polling Loop**: Monitors trace file for new data
-2. **JSONL Parsing**: Reads one OTLP trace per line
+2. **JSONL Parsing**: Reads one OTLP trace per line, once the line is finished
 3. **Span Extraction**: Extracts spans from nested `resourceSpans → scopeSpans → spans` structure
 4. **Filtering**: Processes only LLM spans (`openinference.span.kind == "LLM"`)
 5. **Deduplication**: Tracks `trace_id:span_id` to avoid duplicates
 6. **Transformation**: Maps OTLP attributes to Revenium's API schema
 7. **API Post**: Sends metering data to Revenium
-8. **Checkpointing**: Saves file offset and dedupe keys atomically
+8. **Retry**: Sends a record again when a send fails
+9. **Checkpointing**: Saves file offset and dedupe keys atomically after each record
+
+### When a Send Fails
+
+The bridge sends the record again with the same transaction ID, so its usage is counted once. Later records wait until it is accepted or given up on.
+
+| What happened | Tries |
+|---------------|-------|
+| Revenium refused or redirected the record, or its answer makes no sense | 3 |
+| The service, key or address is at fault, or no answer came back | 60, about an hour |
+| Revenium cannot be reached, or no key is set | No limit |
+
+The Helm chart's default key, `REPLACE_ME`, counts as a wrong key, not as no key. Until `revenium.apiKey` is set to a real key, records are given up on after their tries.
+
+A success status means the record was accepted, even if the rest of the answer is damaged. The bridge does not follow redirects, so set `REVENIUM_API_URL` to the address that accepts records.
+
+Pauses between tries grow to one minute, except in the first case, where the record is tried again after one poll interval. When the tries are used up, the bridge logs that the record's usage is not recorded and continues with the next one.
+
+Records that are still waiting are kept only in the trace file. Replacing the pod removes that file, and those records are lost. A collector restart does not empty the file, only a replaced pod does, and a collector killed within about a second of a large write can lose that batch and the next one.
 
 ### Crash Resilience
 
@@ -303,6 +322,15 @@ bridge.py
    ```bash
    kubectl logs -n observability <pod> -c revenium-bridge | grep ERROR
    ```
+
+4. Check for usage that is waiting or was not recorded:
+   ```bash
+   kubectl logs -n observability <pod> -c revenium-bridge | grep -iE "not being recorded|not recorded"
+   ```
+   - `Usage is not being recorded`: a record was not accepted and will be sent again. The lines before it give the reason.
+   - `REVENIUM_METERING_API_KEY is not set`: no key is set, so nothing is sent.
+   - `Giving up on span`: the record's tries are used up. Its usage is not recorded.
+   - `Skipping a line that cannot be read` or `Skipping span`: the trace data could not be turned into a usage record.
 
 ### Duplicate Metering Events
 

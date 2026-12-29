@@ -1,10 +1,19 @@
 import os
 import json
+import math
+import ssl
+import sys
 import time
 import uuid
 import signal
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import nullcontext, redirect_stdout
 from datetime import datetime, timezone
+from http.client import BadStatusLine, RemoteDisconnected
+from itertools import islice
 import requests
+import urllib3
 
 # ---- Config -------------------------------------------------
 
@@ -23,6 +32,16 @@ MAX_DEDUPE_KEYS = int(os.getenv("MAX_DEDUPE_KEYS", "10000"))
 # Maximum characters for input/output text logging
 MAX_TEXT_LENGTH = 500
 
+REFUSALS_BEFORE_GIVING_UP = 3
+FAILED_ANSWERS_BEFORE_GIVING_UP = 60
+NEVER_GIVE_UP = math.inf
+FIRST_RETRY_DELAY_SECONDS = POLL_INTERVAL_SECONDS or 0.1
+LONGEST_RETRY_DELAY_SECONDS = 60
+# Several times the 10 s limit on each wait, so an address with a few unanswering IPs still counts as unreachable.
+LONGEST_TRY_SECONDS = 60
+STATUSES_NOT_ABOUT_THE_RECORD = {401, 403, 404, 408, 429}
+PROXY_COULD_NOT_CONNECT = "Tunnel connection failed"
+
 shutdown_requested = False
 
 
@@ -33,6 +52,18 @@ def _handle_signal(signum, frame):
 
 signal.signal(signal.SIGINT, _handle_signal)
 signal.signal(signal.SIGTERM, _handle_signal)
+
+
+# Not an Exception, so that no handler inside the HTTP libraries can swallow or rename it.
+class TryTookTooLong(BaseException):
+    pass
+
+
+def _end_the_try(signum, frame):
+    raise TryTookTooLong
+
+
+signal.signal(signal.SIGALRM, _end_the_try)
 
 
 # ---- Provider Normalization ---------------------------------
@@ -85,12 +116,15 @@ def load_checkpoint() -> dict:
         return {"offset": 0, "dedupe": []}
 
 
-def save_checkpoint(offset: int, dedupe_keys: list[str]) -> None:
-    os.makedirs(os.path.dirname(CHECKPOINT_FILE), exist_ok=True)
+def save_checkpoint(offset: int, dedupe: dict[str, None]) -> None:
     tmp = CHECKPOINT_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({"offset": offset, "dedupe": dedupe_keys[-MAX_DEDUPE_KEYS:]}, f)
-    os.replace(tmp, CHECKPOINT_FILE)
+    try:
+        os.makedirs(os.path.dirname(CHECKPOINT_FILE), exist_ok=True)
+        with open(tmp, "w") as f:
+            json.dump({"offset": offset, "dedupe": list(dedupe)}, f)
+        os.replace(tmp, CHECKPOINT_FILE)
+    except OSError as e:
+        print(f"[bridge] Could not save the checkpoint: {e}")
 
 
 # ---- OTLP JSON parsing helpers ------------------------------
@@ -601,19 +635,105 @@ def refuse_characters_no_header_can_carry(api_key: str) -> None:
         if not "!" <= character <= "~":
             raise SystemExit(
                 f"[bridge] ERROR: REVENIUM_METERING_API_KEY contains U+{ord(character):04X} at position {position}; "
-                "a key holds only visible ASCII characters."
+                "a key holds only visible ASCII characters. Usage is not being recorded."
             )
 
 
-def post_to_revenium(payload: dict) -> bool:
-    if not REVENIUM_API_KEY:
-        raise RuntimeError("REVENIUM_METERING_API_KEY is not set")
+class SendFailed(Exception):
+    def __init__(self, tries_allowed: float):
+        super().__init__(tries_allowed)
+        self.tries_allowed = tries_allowed
 
-    # Log full payload before sending
-    print(f"[Revenium] Sending payload: {json.dumps(payload, indent=2)}")
+
+def service_could_not_be_reached(error: requests.exceptions.RequestException) -> bool:
+    if isinstance(error, (
+        requests.exceptions.MissingSchema,
+        requests.exceptions.InvalidSchema,
+        requests.exceptions.InvalidURL,
+    )):
+        return True
+
+    cause = error.args[0] if error.args else None
+    if not isinstance(cause, urllib3.exceptions.MaxRetryError):
+        return False
+
+    reason = cause.reason
+    if isinstance(reason, urllib3.exceptions.ProxyError):
+        reason = reason.original_error
+    if isinstance(reason, urllib3.exceptions.SSLError):
+        return isinstance(reason.args[0], ssl.SSLCertVerificationError)
+    if isinstance(reason, (urllib3.exceptions.NewConnectionError, urllib3.exceptions.ConnectTimeoutError)):
+        return True
+    return str(reason).startswith(PROXY_COULD_NOT_CONNECT)
+
+
+def tries_allowed_after_status(status: int) -> int:
+    if status in STATUSES_NOT_ABOUT_THE_RECORD or status >= 500:
+        return FAILED_ANSWERS_BEFORE_GIVING_UP
+    return REFUSALS_BEFORE_GIVING_UP
+
+
+def answer_has_no_usable_status(error: requests.exceptions.RequestException) -> bool:
+    cause = error.args[0] if error.args else None
+    if isinstance(cause, urllib3.exceptions.MaxRetryError):
+        cause = cause.reason
+    if not isinstance(cause, (urllib3.exceptions.ProtocolError, urllib3.exceptions.ProxyError)):
+        return False
+    reason = cause.args[-1]
+    return isinstance(reason, BadStatusLine) and not isinstance(reason, RemoteDisconnected)
+
+
+def unreadable_answer(error: Exception) -> str:
+    return f"the answer cannot be read ({type(error).__name__})"
+
+
+def text_of_failed_answer(answer: requests.Response) -> str:
+    try:
+        return answer.text
+    except (Exception, TryTookTooLong) as e:
+        return unreadable_answer(e)
+
+
+def was_recorded(answer: requests.Response) -> bool:
+    return 200 <= answer.status_code < 300
+
+
+class SessionThatFollowsNoRedirect(requests.Session):
+    # allow_redirects=False still parses the new address, which can raise before the status is seen.
+    def get_redirect_target(self, resp: requests.Response) -> None:
+        return None
+
+
+def post_to_revenium(payload: dict, is_retry: bool) -> None:
+    try:
+        # Repeats, in case the first alarm lands where Python discards exceptions, such as a finalizer.
+        signal.setitimer(signal.ITIMER_REAL, LONGEST_TRY_SECONDS, LONGEST_TRY_SECONDS)
+        send_to_revenium(payload, is_retry)
+    except SendFailed:
+        raise
+    except (Exception, TryTookTooLong) as e:
+        print(f"[Revenium] Request failed transactionId={payload['transactionId']} ({type(e).__name__})")
+        raise SendFailed(FAILED_ANSWERS_BEFORE_GIVING_UP)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def send_to_revenium(payload: dict, is_retry: bool) -> None:
+    if not REVENIUM_API_KEY:
+        print("[bridge] REVENIUM_METERING_API_KEY is not set: usage is not being recorded.")
+        raise SendFailed(NEVER_GIVE_UP)
+
+    transaction_id = payload["transactionId"]
+
+    def print_request_failure(error: Exception) -> None:
+        detail = "" if is_retry else f": {error}"
+        print(f"[Revenium] Request failed transactionId={transaction_id} ({type(error).__name__}){detail}")
 
     try:
-        r = requests.post(
+        if not is_retry:
+            print(f"[Revenium] Sending payload: {json.dumps(payload, indent=2)}")
+
+        with SessionThatFollowsNoRedirect() as session, session.post(
             REVENIUM_API_URL,
             headers={
                 "x-api-key": REVENIUM_API_KEY,
@@ -622,46 +742,82 @@ def post_to_revenium(payload: dict) -> bool:
             },
             json=payload,
             timeout=10,
-        )
-        if not r.ok:
-            print(f"[Revenium] ERROR {r.status_code}: {r.text}")
-            print(f"[Revenium] Failed payload: {json.dumps(payload, indent=2)}")
-            return False
-        print(f"[Revenium] OK transactionId={payload.get('transactionId')} agent={payload.get('agent')} tokens={payload.get('totalTokenCount')}")
-        return True
+            stream=True,
+        ) as r:
+            if not was_recorded(r):
+                detail = "" if is_retry else f": {text_of_failed_answer(r)}"
+                print(f"[Revenium] ERROR {r.status_code} transactionId={transaction_id}{detail}")
+                raise SendFailed(tries_allowed_after_status(r.status_code))
+    except requests.exceptions.InvalidJSONError as e:
+        print_request_failure(e)
+        raise SendFailed(REFUSALS_BEFORE_GIVING_UP)
     except requests.exceptions.RequestException as e:
-        print(f"[Revenium] Request failed: {e}")
-        print(f"[Revenium] Failed payload: {json.dumps(payload, indent=2)}")
-        return False
+        if answer_has_no_usable_status(e):
+            print(f"[Revenium] Request failed transactionId={transaction_id}: {unreadable_answer(e)}")
+            raise SendFailed(REFUSALS_BEFORE_GIVING_UP)
+        print_request_failure(e)
+        raise SendFailed(NEVER_GIVE_UP if service_could_not_be_reached(e) else FAILED_ANSWERS_BEFORE_GIVING_UP)
+
+    print(f"[Revenium] OK transactionId={transaction_id} agent={payload.get('agent')} tokens={payload.get('totalTokenCount')}")
 
 
 # ---- Main tail loop -----------------------------------------
 
-def process_otlp_batch(obj: dict, dedupe_set: set, dedupe_list: list) -> list[str]:
-    """
-    Process a single OTLP JSON batch.
-    Returns list of new dedupe keys for successfully processed spans.
-    """
-    new_keys = []
+class HeldRecord:
+    def __init__(self):
+        self.release()
 
-    spans, resource_attrs = extract_spans_from_otlp_json(obj)
+    def release(self) -> None:
+        self.key = None
+        self.failures = Counter()
+        self.delay = FIRST_RETRY_DELAY_SECONDS
+        self.next_delay = FIRST_RETRY_DELAY_SECONDS
+        self.next_try = 0.0
 
-    if not spans:
-        return new_keys
+    def is_waiting(self) -> bool:
+        return self.key is not None and time.monotonic() < self.next_try
 
-    print(f"[bridge] Processing batch with {len(spans)} spans")
+    def try_again_later(self, key: str, tries_allowed: float) -> bool:
+        self.key = key
+        self.failures[tries_allowed] += 1
+        if self.failures[tries_allowed] >= tries_allowed:
+            return False
 
-    # Build span lookup for hierarchy traversal
-    span_lookup = {}
-    for sp in spans:
-        span_id = sp.get("span_id")
-        if span_id:
-            span_lookup[span_id] = sp
+        if tries_allowed == REFUSALS_BEFORE_GIVING_UP:
+            self.delay = FIRST_RETRY_DELAY_SECONDS
+        else:
+            self.delay = self.next_delay
+            self.next_delay = min(self.next_delay * 2, LONGEST_RETRY_DELAY_SECONDS)
+        self.next_try = time.monotonic() + self.delay
+        return True
 
-    # Process only LLM spans
-    llm_spans = [sp for sp in spans if sp["attrs"].get("openinference.span.kind") == "LLM"]
 
-    print(f"[bridge] Found {len(llm_spans)} LLM spans to meter")
+def finished_lines(offset: int) -> Iterator[tuple[str, int]]:
+    with open(TRACE_FILE, "rb") as f:
+        f.seek(offset)
+        for raw_line in f:
+            if not raw_line.endswith(b"\n"):
+                return
+            offset += len(raw_line)
+            yield raw_line.decode("utf-8", errors="ignore"), offset
+
+
+def unsent_records(line: str, dedupe: dict[str, None], is_retry: bool) -> Iterator[tuple[str, dict]]:
+    if not line.strip():
+        return
+
+    try:
+        spans, resource_attrs = extract_spans_from_otlp_json(json.loads(line))
+        span_lookup = {sp["span_id"]: sp for sp in spans if sp["span_id"]}
+        llm_spans = [sp for sp in spans if sp["attrs"].get("openinference.span.kind") == "LLM"]
+    except Exception as e:
+        print(f"[bridge] Skipping a line that cannot be read ({type(e).__name__}): its usage is not recorded.")
+        return
+
+    already_logged = is_retry
+    if spans and not already_logged:
+        print(f"[bridge] Processing batch with {len(spans)} spans")
+        print(f"[bridge] Found {len(llm_spans)} LLM spans to meter")
 
     for sp in llm_spans:
         trace_id = sp.get("trace_id")
@@ -671,26 +827,65 @@ def process_otlp_batch(obj: dict, dedupe_set: set, dedupe_list: list) -> list[st
             continue
 
         dedupe_key = f"{trace_id}:{span_id}"
-        if dedupe_key in dedupe_set:
-            print(f"[bridge] Skipping duplicate span {span_id}")
+        if dedupe_key in dedupe:
+            if not already_logged:
+                print(f"[bridge] Skipping duplicate span {span_id}")
             continue
 
-        payload = build_payload(sp, span_lookup, resource_attrs)
+        try:
+            with redirect_stdout(None) if already_logged else nullcontext():
+                payload = build_payload(sp, span_lookup, resource_attrs)
+        except Exception as e:
+            print(f"[bridge] Skipping span {span_id} ({type(e).__name__}): its usage is not recorded.")
+            dedupe[dedupe_key] = None
+            continue
 
-        if post_to_revenium(payload):
-            new_keys.append(dedupe_key)
+        already_logged = False
+        yield dedupe_key, payload
 
-    return new_keys
+
+def meter_line(line: str, offset: int, dedupe: dict[str, None], held: HeldRecord) -> bool:
+    for key, payload in unsent_records(line, dedupe, is_retry=held.key is not None):
+        if shutdown_requested:
+            return False
+
+        if held.key not in (None, key):
+            held.release()
+
+        span_id = payload["transactionId"]
+        try:
+            post_to_revenium(payload, is_retry=held.key is not None)
+        except SendFailed as failure:
+            if held.try_again_later(key, failure.tries_allowed):
+                print(
+                    f"[bridge] Usage is not being recorded: span {span_id} was not accepted. "
+                    f"Trying again in {held.delay:g} s."
+                )
+                return False
+            print(f"[bridge] Giving up on span {span_id}: its usage is not recorded.")
+
+        held.release()
+        dedupe[key] = None
+        save_checkpoint(offset, dedupe)
+
+    return True
+
+
+def forget_oldest_keys(dedupe: dict[str, None]) -> None:
+    surplus = len(dedupe) - max(MAX_DEDUPE_KEYS, 0)
+    for key in list(islice(dedupe, max(surplus, 0))):
+        del dedupe[key]
 
 
 def main():
+    sys.stdout.reconfigure(errors="backslashreplace")
     refuse_characters_no_header_can_carry(REVENIUM_API_KEY)
     cp = load_checkpoint()
     offset = int(cp.get("offset", 0))
-    dedupe = list(cp.get("dedupe", []))
-    dedupe_set = set(dedupe)
+    dedupe = dict.fromkeys(cp.get("dedupe", []))
+    held = HeldRecord()
 
-    print(f"[bridge] Starting. file={TRACE_FILE} offset={offset} dedupe_count={len(dedupe_set)}")
+    print(f"[bridge] Starting. file={TRACE_FILE} offset={offset} dedupe_count={len(dedupe)}")
     print(f"[bridge] Config: org={ORG_ID} product={PRODUCT_ID} api_url={REVENIUM_API_URL}")
 
     while not shutdown_requested:
@@ -704,44 +899,25 @@ def main():
             if offset > size:
                 print(f"[bridge] File truncated (size={size}, offset={offset}), resetting offset")
                 offset = 0
+                held.release()
 
-            with open(TRACE_FILE, "r", encoding="utf-8", errors="ignore") as f:
-                f.seek(offset)
-                chunk = f.read()
-                offset = f.tell()
-
-            if not chunk:
+            if held.is_waiting():
                 time.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
-            # Expect JSONL (one JSON object per line)
             lines_processed = 0
-            for line in chunk.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError as e:
-                    print(f"[bridge] JSON decode error: {e}")
-                    continue
-
+            for line, end_of_line in finished_lines(offset):
+                if shutdown_requested or not meter_line(line, offset, dedupe, held):
+                    break
+                offset = end_of_line
+                forget_oldest_keys(dedupe)
                 lines_processed += 1
-                new_keys = process_otlp_batch(obj, dedupe_set, dedupe)
 
-                for key in new_keys:
-                    dedupe.append(key)
-                    dedupe_set.add(key)
+            if lines_processed == 0:
+                time.sleep(POLL_INTERVAL_SECONDS)
+                continue
 
-                # Trim dedupe list if needed
-                if len(dedupe) > MAX_DEDUPE_KEYS:
-                    dedupe = dedupe[-MAX_DEDUPE_KEYS:]
-                    dedupe_set = set(dedupe)
-
-            if lines_processed > 0:
-                print(f"[bridge] Processed {lines_processed} OTLP batches")
-
+            print(f"[bridge] Processed {lines_processed} OTLP batches")
             save_checkpoint(offset, dedupe)
 
         except Exception as e:

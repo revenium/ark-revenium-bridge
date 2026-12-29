@@ -68,5 +68,16 @@ class ChartScriptTest(unittest.TestCase):
                 self.assertIn(REFUSAL, render.stderr)
 
 
+@unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+class ChartCollectorTest(unittest.TestCase):
+    def test_a_collector_restart_keeps_the_trace_file(self):
+        render = render_config_maps(CHART)
+        self.assertEqual(render.returncode, 0, render.stderr)
+
+        self.assertIn(
+            "      file:\n        path: /var/log/otel/ark-traces.jsonl\n        append: true\n", render.stdout
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

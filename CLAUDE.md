@@ -80,6 +80,8 @@ kubectl logs -n observability -l app.kubernetes.io/name=ark-revenium-bridge -c o
 
 1. **Checkpointing System** (`load_checkpoint()`, `save_checkpoint()`):
    - Tracks file offset and dedupe keys to survive restarts
+   - The offset is the end of the last line whose records are all settled: accepted, given up on or skipped
+   - Saved after each settled record and after each pass that finishes a line
    - Atomic writes using temp file + `os.replace()`
 
 2. **OTLP JSON Parsing** (`extract_spans_from_otlp_json()`, `_attr_map()`):
@@ -103,7 +105,19 @@ kubectl logs -n observability -l app.kubernetes.io/name=ark-revenium-bridge -c o
 5. **Polling Loop** (`main()`):
    - Handles file rotation (resets offset if file shrank)
    - Graceful shutdown on SIGINT/SIGTERM
-   - JSONL parsing (one trace per line)
+   - JSONL parsing (one trace per line, read once the line is finished)
+   - Sends a record again when a send fails, and holds later records until it is settled:
+
+     | Result of a send | Tries | Pause between tries |
+     |---|---|---|
+     | Record refused (any 1xx, any 3xx, any other 4xx, or it cannot be written as JSON), or an answer with no usable status | 3 | One poll interval |
+     | 401, 403, 404, 408, 429, any 5xx, no complete answer, or any other failure | 60 | Doubles from one poll interval, up to 60 s |
+     | Service cannot be reached (no connection, certificate not trusted, bad address), or no key set | No limit | Doubles from one poll interval, up to 60 s |
+
+   - The status of a failed send decides its tries, even when the rest of the answer cannot be read
+   - A 2xx status means recorded, whatever the rest of the answer holds
+   - A redirect is never followed, so the key only goes to the configured address
+   - Skips a line that cannot be read, or a single record that cannot be built, with a warning
 
 ### Helm Chart
 
@@ -124,10 +138,10 @@ kubectl logs -n observability -l app.kubernetes.io/name=ark-revenium-bridge -c o
 
 1. **File-based integration**: OTEL Collector exports to local file rather than direct HTTP endpoint to decouple components and provide crash resilience via checkpointing
 
-2. **Deduplication strategy**: In-memory set of recent `trace_id:span_id` keys (max 10k) prevents duplicate metering when file is re-read after restarts
+2. **Deduplication strategy**: In-memory set of recent `trace_id:span_id` keys (max 10k) prevents duplicate metering when file is re-read after restarts. The set holds records that were sent, given up on or skipped, so correcting a key later does not bring back a record that was given up on
 
 3. **Graceful shutdown**: Signal handling ensures checkpoint is saved before exit
 
 4. **Tool name mapping**: The `tool.name` attribute from OTLP is mapped to both `taskType` and `operationSubtype` in Revenium payloads (see bridge.py:154-157)
 
-5. **Error handling**: Non-OK HTTP responses from Revenium API are logged but do not crash the bridge; the span is not added to dedupe set so it will retry on next pass
+5. **Error handling**: A failed send holds the bridge at that record. It is sent again, with the same transaction ID, until it is accepted or its tries are used up: 3 when it is refused, redirected or the answer makes no sense, 60 for service, key or address errors and missing answers, no limit while the service cannot be reached. The bridge then logs that the record's usage is not recorded and moves on
