@@ -61,6 +61,18 @@ def fail(error):
 bridge.service_could_not_be_reached = fail
 """
 
+CLOCK_PRINTED_AT_EACH_TRY = """
+post = bridge.post_to_revenium
+
+
+def print_clock_and_post(payload, is_retry):
+    print(f"Trying {payload['transactionId']} at {bridge.time.now:g} s")
+    post(payload, is_retry)
+
+
+bridge.post_to_revenium = print_clock_and_post
+"""
+
 SHORT_LIMITS_ON_A_TRY = """
 bridge.LONGEST_TRY_SECONDS = 0.5
 bridge.FAILED_ANSWERS_BEFORE_GIVING_UP = 4
@@ -577,6 +589,24 @@ class FailedSendTest(BridgeTestCase):
         output = bridge.stop()
 
         self.assertIn(f"{NOT_BEING_RECORDED}: span new was not accepted. Trying again in 0.5 s.", output)
+
+    def test_the_first_record_of_a_shrunk_trace_file_does_not_wait_for_the_old_pause(self):
+        folder = self.folder_with_trace(trace_line(llm_span("earlier")) + trace_line(llm_span("held")))
+
+        def answer_for(transaction_id, attempt):
+            if transaction_id == "held" and attempt == 8:
+                self.replace_trace(folder, trace_line(llm_span("new")))
+            return 503 if transaction_id == "held" else 200
+
+        stub = self.start_stub(answer_for=answer_for)
+        bridge = self.start_bridge(folder, stub.url, fake_clock=True, fault=CLOCK_PRINTED_AT_EACH_TRY)
+        wait_until(lambda: "new" in stub.accepted)
+        output = bridge.stop()
+
+        self.assertEqual(pauses_in(output)[-1], "60")
+        last_try_of_held = re.findall(r"Trying held at (\S+) s", output)[-1]
+        first_try_of_new = re.findall(r"Trying new at (\S+) s", output)[0]
+        self.assertEqual(float(first_try_of_new) - float(last_try_of_held), 0.5)
 
     def test_a_replaced_trace_file_does_not_pass_its_tries_to_another_record(self):
         cases = {
