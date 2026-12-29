@@ -110,7 +110,7 @@ kubectl logs -n observability -l app.kubernetes.io/name=ark-revenium-bridge -c o
 
      | Result of a send | Tries | Pause between tries |
      |---|---|---|
-     | Record refused (any 3xx, any other 4xx, or it cannot be written as JSON), or an answer with no usable status | 3 | One poll interval |
+     | Record refused (any 1xx, any 3xx, any other 4xx, or it cannot be written as JSON), or an answer with no usable status | 3 | One poll interval |
      | 401, 403, 404, 408, 429, any 5xx, no complete answer, or any other failure | 60 | Doubles from one poll interval, up to 60 s |
      | Service cannot be reached (no connection, certificate not trusted, bad address), or no key set | No limit | Doubles from one poll interval, up to 60 s |
 
