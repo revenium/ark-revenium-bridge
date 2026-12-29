@@ -176,7 +176,7 @@ A success status means the record was accepted, even if the rest of the answer i
 
 Pauses between tries grow to one minute, except in the first case, where the record is tried again after one poll interval. When the tries are used up, the bridge logs that the record's usage is not recorded and continues with the next one.
 
-Records that are still waiting are kept only in the trace file. Replacing the pod removes that file, and those records are lost.
+Records that are still waiting are kept only in the trace file. Replacing the pod removes that file, and those records are lost. A collector restart does not empty the file, only a replaced pod does, and a collector killed within about a second of a large write can lose that batch and the next one.
 
 ### Crash Resilience
 
