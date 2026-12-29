@@ -495,7 +495,7 @@ class FailedSendTest(BridgeTestCase):
                 self.assertEqual(elsewhere.key_matches, [])
 
     def test_a_status_outside_2xx_does_not_mean_recorded(self):
-        for status, tries in ((103, 3), (600, 60)):
+        for status, tries in ((103, 3), (300, 3), (600, 60)):
             with self.subTest(status):
                 output = self.output_after_giving_up(Answer(status), tries)
 
