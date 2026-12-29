@@ -18,6 +18,7 @@ data:
     exporters:
       file:
         path: {{ .Values.collector.filePath }}
+        append: true
         # If your collector version supports it, you can uncomment format:
         # format: json
 
