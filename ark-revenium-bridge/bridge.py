@@ -849,6 +849,9 @@ def meter_line(line: str, offset: int, dedupe: dict[str, None], held: HeldRecord
         if shutdown_requested:
             return False
 
+        if held.key not in (None, key):
+            held.release()
+
         span_id = payload["transactionId"]
         try:
             post_to_revenium(payload, is_retry=held.key is not None)
