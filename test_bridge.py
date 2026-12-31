@@ -78,6 +78,91 @@ bridge.LONGEST_TRY_SECONDS = 0.5
 bridge.FAILED_ANSWERS_BEFORE_GIVING_UP = 4
 """
 
+STUCK_NAME_LOOKUPS = """
+import _socket
+import threading
+
+look_up = _socket.getaddrinfo
+lookups = []
+
+
+def stay_stuck_five_times(host, *question):
+    lookups.append(host)
+    print("Looking up")
+    if len(lookups) > 5:
+        return look_up("127.0.0.1", *question)
+    while True:
+        try:
+            threading.Event().wait()
+        except bridge.TryTookTooLong:
+            pass
+
+
+_socket.getaddrinfo = stay_stuck_five_times
+"""
+
+NO_NEW_THREAD_FIVE_TIMES = """
+import threading
+
+start = threading.Thread.start
+refused = []
+
+
+def refuse_five_times(thread):
+    if len(refused) < 5:
+        refused.append(thread)
+        raise RuntimeError("can't start new thread")
+    start(thread)
+
+
+threading.Thread.start = refuse_five_times
+"""
+
+LIMIT_PRINTED_WHEN_SET = """
+set_timer = bridge.signal.setitimer
+
+
+def print_limit_and_set_timer(timer, seconds, *interval):
+    print(f"Limit set to {seconds:g} s")
+    return set_timer(timer, seconds, *interval)
+
+
+bridge.signal.setitimer = print_limit_and_set_timer
+"""
+
+FIRST_RECORD_BLOCKS = """
+import threading
+
+send = bridge.requests.Session.send
+
+
+def block_first_record(session, request, **options):
+    if b'"first"' in request.body:
+        block()
+    return send(session, request, **options)
+
+
+bridge.requests.Session.send = block_first_record
+"""
+
+FIRST_LIMIT_SWALLOWED = FIRST_RECORD_BLOCKS + """
+def block():
+    try:
+        threading.Event().wait()
+    except bridge.TryTookTooLong:
+        pass
+    threading.Event().wait()
+"""
+
+EVERY_ORDINARY_EXCEPTION_CAUGHT = FIRST_RECORD_BLOCKS + """
+def block():
+    while True:
+        try:
+            threading.Event().wait()
+        except Exception:
+            pass
+"""
+
 SAMPLE_TRACE = (
     '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"abc123","spanId":"span1","name":"test",'
     '"startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000","attributes":['
@@ -676,6 +761,75 @@ class FailedSendTest(BridgeTestCase):
         bridge.stop()
 
         self.assertFalse(ended)
+
+    def test_a_try_stuck_in_a_name_lookup_ends_at_the_limit_and_the_record_waits(self):
+        stub = self.start_stub()
+        bridge = self.start_bridge_with_stuck_name_lookups(stub)
+        wait_until(lambda: "first" in stub.accepted)
+        time.sleep(QUIET_SECONDS)
+        output = bridge.kill()
+
+        self.assert_the_record_waited_five_times(output, stub)
+        self.assertEqual(output.count("Request failed transactionId=first (LookupTookTooLong)"), 5)
+
+    def test_a_stop_request_during_a_name_lookup_ends_the_bridge(self):
+        bridge = self.start_bridge_with_stuck_name_lookups(self.start_stub())
+        wait_until(lambda: "Looking up" in bridge.output())
+        output = bridge.stop()
+
+        self.assertEqual(bridge.process.returncode, 0)
+        self.assertIn("Looking up", output)
+        self.assertIn("Shutdown requested; exiting.", output)
+
+    def start_bridge_with_stuck_name_lookups(self, stub):
+        return self.start_bridge(
+            self.folder_with_trace(trace_line(llm_span("first"))),
+            f"http://meter.invalid:{stub.server_port}/meter",
+            fake_clock=True,
+            fault=SHORT_LIMITS_ON_A_TRY + STUCK_NAME_LOOKUPS,
+        )
+
+    def test_a_record_waits_while_no_name_lookup_can_be_started(self):
+        stub = self.start_stub()
+        folder = self.folder_with_trace(trace_line(llm_span("first")))
+        fault = SHORT_LIMITS_ON_A_TRY + NO_NEW_THREAD_FIVE_TIMES
+        bridge = self.start_bridge(folder, stub.url, fake_clock=True, fault=fault)
+        wait_until(lambda: "first" in stub.accepted)
+        time.sleep(QUIET_SECONDS)
+        output = bridge.stop()
+
+        self.assert_the_record_waited_five_times(output, stub)
+
+    def assert_the_record_waited_five_times(self, output, stub):
+        self.assertEqual(output.count(f"{NOT_BEING_RECORDED}: span first"), 5)
+        self.assertNotIn("Giving up", output)
+        self.assertEqual(stub.posted, ["first"])
+
+    def test_a_try_is_given_sixty_seconds(self):
+        stub = self.start_stub()
+        folder = self.folder_with_trace(trace_line(llm_span("first")))
+        bridge = self.start_bridge(folder, stub.url, fake_clock=True, fault=LIMIT_PRINTED_WHEN_SET)
+        wait_until(lambda: "first" in stub.accepted)
+        output = bridge.stop()
+
+        self.assertEqual(re.findall(r"Limit set to (\S+) s", output)[:1], ["60"])
+
+    def test_a_try_that_survives_the_limit_once_is_still_ended(self):
+        cases = {
+            "swallows the first limit and blocks again": FIRST_LIMIT_SWALLOWED,
+            "catches every ordinary exception": EVERY_ORDINARY_EXCEPTION_CAUGHT,
+        }
+        for name, fault in cases.items():
+            with self.subTest(name):
+                stub = self.start_stub()
+                folder = self.folder_with_trace(trace_line(llm_span("first")) + trace_line(llm_span("second")))
+                bridge = self.start_bridge(folder, stub.url, fake_clock=True, fault=SHORT_LIMITS_ON_A_TRY + fault)
+                wait_until(lambda: "second" in stub.accepted)
+                output = bridge.stop()
+
+                self.assertEqual(output.count("Request failed transactionId=first (TryTookTooLong)"), 4)
+                self.assertIn("Giving up on span first: its usage is not recorded.", output)
+                self.assertEqual(stub.accepted, ["second"])
 
     def output_after_giving_up(self, answer, tries, through_a_proxy=False, fault=""):
         stub = self.start_stub(answer_for=fail_first_record(answer))
