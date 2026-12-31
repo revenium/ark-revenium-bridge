@@ -1,8 +1,10 @@
 import os
 import json
 import math
+import socket
 import ssl
 import sys
+import threading
 import time
 import uuid
 import signal
@@ -39,6 +41,7 @@ FIRST_RETRY_DELAY_SECONDS = POLL_INTERVAL_SECONDS or 0.1
 LONGEST_RETRY_DELAY_SECONDS = 60
 # Several times the 10 s limit on each wait, so an address with a few unanswering IPs still counts as unreachable.
 LONGEST_TRY_SECONDS = 60
+LOOKUP_CHECK_SECONDS = 1
 STATUSES_NOT_ABOUT_THE_RECORD = {401, 403, 404, 408, 429}
 PROXY_COULD_NOT_CONNECT = "Tunnel connection failed"
 
@@ -64,6 +67,51 @@ def _end_the_try(signum, frame):
 
 
 signal.signal(signal.SIGALRM, _end_the_try)
+
+
+class LookupTookTooLong(TryTookTooLong):
+    pass
+
+
+system_lookup = socket.getaddrinfo
+
+
+class NameLookup(threading.Thread):
+    def __init__(self, question, options):
+        super().__init__(daemon=True)
+        self.question = question
+        self.options = options
+        self.finished = threading.Event()
+        self.addresses = None
+        self.error = None
+
+    def run(self) -> None:
+        try:
+            self.addresses = system_lookup(*self.question, **self.options)
+        except BaseException as e:
+            self.error = e
+        finally:
+            self.finished.set()
+
+
+def look_up_within_the_limit(*question, **options):
+    lookup = NameLookup(question, options)
+    try:
+        try:
+            lookup.start()
+        except RuntimeError as e:
+            raise OSError(str(e)) from e
+        # Wakes often: a signal the system hands to the other thread does not interrupt this wait.
+        while not lookup.finished.wait(LOOKUP_CHECK_SECONDS):
+            pass
+    except TryTookTooLong:
+        raise LookupTookTooLong
+    if lookup.error is not None:
+        raise lookup.error
+    return lookup.addresses
+
+
+socket.getaddrinfo = look_up_within_the_limit
 
 
 # ---- Provider Normalization ---------------------------------
@@ -713,7 +761,7 @@ def post_to_revenium(payload: dict, is_retry: bool) -> None:
         raise
     except (Exception, TryTookTooLong) as e:
         print(f"[Revenium] Request failed transactionId={payload['transactionId']} ({type(e).__name__})")
-        raise SendFailed(FAILED_ANSWERS_BEFORE_GIVING_UP)
+        raise SendFailed(NEVER_GIVE_UP if isinstance(e, LookupTookTooLong) else FAILED_ANSWERS_BEFORE_GIVING_UP)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
 
