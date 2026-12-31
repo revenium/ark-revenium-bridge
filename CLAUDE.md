@@ -112,8 +112,9 @@ kubectl logs -n observability -l app.kubernetes.io/name=ark-revenium-bridge -c o
      |---|---|---|
      | Record refused (any 1xx, any 3xx, any other 4xx, or it cannot be written as JSON), or an answer with no usable status | 3 | One poll interval |
      | 401, 403, 404, 408, 429, any 5xx, no complete answer, or any other failure | 60 | Doubles from one poll interval, up to 60 s |
-     | Service cannot be reached (no connection, certificate not trusted, bad address), or no key set | No limit | Doubles from one poll interval, up to 60 s |
+     | Service cannot be reached (no connection, no answer to the name lookup within the limit, certificate not trusted, bad address), or no key set | No limit | Doubles from one poll interval, up to 60 s |
 
+   - One try, name lookup included, ends after 60 s
    - The status of a failed send decides its tries, even when the rest of the answer cannot be read
    - A 2xx status means recorded, whatever the rest of the answer holds
    - A redirect is never followed, so the key only goes to the configured address
