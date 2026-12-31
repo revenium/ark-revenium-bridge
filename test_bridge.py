@@ -101,6 +101,18 @@ def stay_stuck_five_times(host, *question):
 _socket.getaddrinfo = stay_stuck_five_times
 """
 
+FAILING_NAME_LOOKUPS = """
+import _socket
+
+
+def fail_to_look_up(*question):
+    print("Looking up")
+    raise _socket.gaierror(_socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+
+_socket.getaddrinfo = fail_to_look_up
+"""
+
 NO_NEW_THREAD_FIVE_TIMES = """
 import threading
 
@@ -122,9 +134,9 @@ LIMIT_PRINTED_WHEN_SET = """
 set_timer = bridge.signal.setitimer
 
 
-def print_limit_and_set_timer(timer, seconds, *interval):
-    print(f"Limit set to {seconds:g} s")
-    return set_timer(timer, seconds, *interval)
+def print_limit_and_set_timer(timer, seconds, interval=0):
+    print(f"Limit set to {seconds:g} s, repeated every {interval:g} s")
+    return set_timer(timer, seconds, interval)
 
 
 bridge.signal.setitimer = print_limit_and_set_timer
@@ -637,6 +649,11 @@ class FailedSendTest(BridgeTestCase):
     def test_records_wait_while_the_proxy_cannot_be_reached(self):
         self.assert_the_record_waits("http://meter.invalid/meter", http_proxy=f"http://{self.address_nobody_listens_on()}")
 
+    def test_records_wait_while_the_name_lookup_fails(self):
+        output = self.assert_the_record_waits("http://meter.invalid/meter", fault=FAILING_NAME_LOOKUPS)
+
+        self.assertGreater(output.count("Looking up"), 60)
+
     @unittest.skipUnless(shutil.which("openssl"), "openssl is not installed")
     def test_records_wait_while_the_certificate_is_not_trusted(self):
         folder = tempfile.TemporaryDirectory()
@@ -663,6 +680,7 @@ class FailedSendTest(BridgeTestCase):
 
         self.assertGreater(output.count("Trying again"), 60)
         self.assertNotIn("Giving up", output)
+        return output
 
     def test_a_shrunk_trace_file_starts_the_pauses_again(self):
         first_line = trace_line(llm_span("earlier"), llm_span("earlier still"))
@@ -812,7 +830,7 @@ class FailedSendTest(BridgeTestCase):
         wait_until(lambda: "first" in stub.accepted)
         output = bridge.stop()
 
-        self.assertEqual(re.findall(r"Limit set to (\S+) s", output)[:1], ["60"])
+        self.assertEqual(re.findall(r"Limit set to (\S+) s, repeated every (\S+) s", output)[:1], [("60", "60")])
 
     def test_a_try_that_survives_the_limit_once_is_still_ended(self):
         cases = {
